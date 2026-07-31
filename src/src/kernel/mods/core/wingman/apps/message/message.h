@@ -24,6 +24,11 @@ enum MessageBoxType {
 // Fixed-size button array cap -- no dialog in this codebase needs more than 3.
 #define MESSAGEBOX_MAX_BUTTONS 3
 
+/**
+ * @brief A modal-style dialog window showing a message, an icon derived from
+ * MessageBoxType (or an explicit override), and up to MESSAGEBOX_MAX_BUTTONS
+ * buttons.
+ */
 class MessageBox : public WingmanApp {
     private:
         // Explicit icon override (0-11); -1 means "derive it from dialogBoxType instead".
@@ -47,9 +52,13 @@ class MessageBox : public WingmanApp {
         int offsetY;
         int padding;
         int thickness;
+        /// Body text; owned by this MessageBox (copied in, freed in the destructor).
         char* message;
+        /// `icon` selects an explicit icon override (0-11); pass -1 to derive it from `dialogBoxType` instead.
         MessageBox(WindowManager* wm, enum MessageBoxType dialogBoxType, const char* message, int icon = -1);
+        /// Repaints the window. `description` is a bitmask selecting which regions (border/background/body/buttons) need repainting.
         void redraw(uint8_t description = 0b00111000);
+        /// Appends a button to the row, relaying out all buttons. @return The new button's index, or -1 if already at MESSAGEBOX_MAX_BUTTONS.
         int addButton(const char* label, uint32_t color, ButtonCallback onClick = NULL, void* userdata = NULL);
     private:
         void draw_border(void);

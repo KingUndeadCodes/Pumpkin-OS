@@ -17,7 +17,10 @@
 #include "../../../../dev/serial/serial.h"
 #include "../../../fontman/fontman.h"
 
-// A standalone showcase window for every Wingman widget (button, text input, checkbox, toggle, slider).
+/**
+ * @brief A standalone showcase window for every Wingman widget (button, text
+ * input, checkbox, toggle, slider).
+ */
 class WidgetDemo : public WingmanApp {
     private:
         void draw_border(void);
@@ -30,13 +33,17 @@ class WidgetDemo : public WingmanApp {
         int offsetY;
         int padding;
         int thickness;
+        /// One instance of each widget kind on display, all owned by this WidgetDemo.
         Button* button;
         TextInput* textInput;
+        /// Traditional-box-style checkbox.
         Checkbox* checkbox;
+        /// Sliding-switch-style checkbox, showcasing CheckboxStyleToggle.
         Checkbox* toggle;
         Slider* slider;
         WidgetDemo(WindowManager* wm);
         ~WidgetDemo();
+        /// Repaints the window in full (border, background, and every widget).
         void redraw(void);
         bool onKeyboard(char key, bool shift, bool meta, unsigned char scancode) override;
         bool onMouseEvent(int x, int y, int dx, int dy, unsigned char buttons, unsigned char pressedEdge) override;

@@ -41,6 +41,10 @@ struct FileGridLayout {
 
 // ISS - Integrated Software Suite
 
+/**
+ * @brief The file browser app: lists a directory's contents in a paginated,
+ * column-major grid and handles navigation, launching files, and playback.
+ */
 class FileManager : public WingmanApp {
     private:
         int EndsWith(const char *str, const char *suffix);
@@ -59,11 +63,15 @@ class FileManager : public WingmanApp {
         int padding;
         int frames;
         int thickness;
+        /// Index of the currently highlighted file within `files`, or -1 for none.
         int currentSelection;
         int fileCount; // Initalized by readDirectory
+        /// The current directory's entries, as read by readDirectory(); owned by this FileManager.
         FileEntity* files;
+        /// Current directory path shown in the title bar; owned by this FileManager.
         char* path;
         FileManager(WindowManager* wm);
+        /// Repaints the window. `description` is a bitmask selecting which regions (border/background/options) need repainting.
         void redraw(uint8_t description = 0b00111000);
     private: // Make this protected.
         void draw_border(void);

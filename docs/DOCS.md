@@ -651,6 +651,56 @@ value untouched, and a fresh click elsewhere on the track jumps straight
 to that position -- clamped correctly at both ends (`0`/`100` observed
 directly in the serial log).
 
+### Two real bugs at `value == min`, found via a user screenshot — DONE (2026-07-31)
+
+Both only showed up at the exact minimum, which is why they survived the
+original 50%-initial-value boot test above.
+
+1. **Fill color visible under the thumb at the true minimum.** `draw()`
+   measured the filled/value portion as `(thumbX + thumbSize/2) - bx` --
+   distance from the track's left edge to the *thumb's center*. But the
+   thumb's center can never sit left of `trackStart` (`bx + thumbSize/2`,
+   since the thumb itself has to stay on-track), so this formula has an
+   inherent floor of `thumbSize/2` and was never actually `0`, even at
+   `value == min`. A sliver of `SLIDER_COLOR_FILL` showed under the thumb
+   at the minimum position when it should have shown nothing. Fixed by
+   gating the whole fill calculation on `value > min`, drawing no fill
+   rect at all otherwise, rather than trying to make the geometric
+   formula itself reach zero.
+2. **Thumb not flush with the track's rounded cap at the minimum**,
+   reported separately after the fix above (screenshot showed the
+   now-correct plain-gray track still visibly peeking out to the left of
+   the ball). Root cause: unlike `Button`/`Checkbox`'s box style (which
+   draw a full-bounds shape first in a border color, then a smaller
+   `thickness`-inset shape on top in the fill color -- a real two-layer
+   border), the thumb only ever drew the second, smaller layer
+   (`thumbX + thickness`, sized `thumbSize - thickness * 2`), with no
+   first layer underneath it at all. At the true minimum, `thumbX == bx`
+   exactly (proven algebraically, and confirmed with a small host-side
+   harness reproducing `slider_thumb_x()`'s exact arithmetic), so the
+   thumb's true footprint is already flush with the track's left cap --
+   but the *visible* white circle, being `thickness` pixels smaller and
+   inset by `thickness` on every side, left a `thickness`-wide ring of
+   the (correctly gray, but still visible) track color exposed around the
+   ball, most noticeably as a gap on the outward side at each extreme.
+   Since the thumb has no separate border color to justify a two-layer
+   draw the way `Button`/`Checkbox` do, fixed by drawing it once at its
+   full `thumbSize` footprint with no inset at all, rather than adding an
+   arbitrary second color just to match the two-layer pattern.
+   `Checkbox`'s toggle-style thumb (`mods/core/wingman/widgets/checkbox.cpp`)
+   has the identical shape of gap at its own extremes, not fixed here
+   since it wasn't reported and is far less noticeable there (the track
+   color is uniform on both sides of the knob, not asymmetric like the
+   slider's fill-vs-track split).
+
+Verified with a standalone host-side C harness reproducing
+`slider_thumb_x()`'s exact integer/float arithmetic (not a boot test --
+see the note on the QEMU boot-menu Enter-key issue blocking headless
+verification this session) across `value = 0, 0.001, 1, 25, 50, 99.999,
+100`: `fillWidth` is exactly `0` at `value == min` and matches the
+pre-fix formula's output at every value above it, confirming the fix
+changes only the minimum case.
+
 ---
 
 ## `mods/core/wingman/wingman.cpp` — window dragging
@@ -1275,6 +1325,124 @@ delivery), not the guest driver. Every frame that did reach the NIC was
 parsed correctly (zero garbage-read lines across all tests). This
 matches why the real streaming use case paces sends to the real
 playback rate rather than bursting.
+
+---
+
+## `mods/dev/pci/drivers/rtl8139.cpp` — audit: unvalidated lengths and unchecked allocations
+
+A dedicated audit (2026-07-31, no reproduction attempted, static read-through
+plus call-graph tracing) of the driver beyond the two bugs already fixed
+above (TX-wait precedence, receive-ring size mismatch). All four findings
+below are still open — this section is a record of what was found, not a
+fix. Each site has a short pointer comment back to this section.
+
+### 1. `RTL8139_SEND_PACKET()` — unbounded stack VLA sized by caller-controlled `len`
+
+```cpp
+void RTL8139_SEND_PACKET(void* data, uint32_t len) {
+    unsigned char tx_buffer[len];
+    ...
+```
+
+`tx_buffer` is a variable-length array sized directly by `len`, with no
+upper bound anywhere before it. Traced the call graph up from here:
+`ethernet_send_packet()` → `RTL8139Methods.send` is reachable from
+`InternetProtocol::sendPacket()` (`mods/dev/net/ip.cpp:81`), which passes
+`htons(packet->length)`, itself `sizeof(ip_packet_t) + len` where that
+`len` is the caller's own payload size (traced up through the UDP send
+path) — i.e. a size that ultimately originates outside this driver, not a
+small fixed constant.
+
+`KSTACK_SIZE` (`mods/dev/tasking/tasking.h`) is `32 * 1024` — every task's
+entire kernel stack. `status |= len & 0x1FFFF;` shows the code's own model
+of the legal range tops out at `0x1FFFF` (131071 bytes), four times a
+whole task stack, and there's no check that `len` is even that small
+before the VLA is declared. A single oversized send blows the stack of
+whatever task calls it — no bounds check, no `malloc` fallback, nothing.
+Worse: `ethernet_send_packet()`'s own `len` parameter is a plain `int`;
+if a caller further up ever passes a negative value, `sizeof(struct
+ethernet_frame) + len` promotes to a huge `unsigned` before reaching here,
+turning one bad caller into an instant, massive stack smash rather than a
+merely large one.
+
+### 2. `RTL8139_RECEIVE_PACKET()` — NIC-reported length trusted without validation
+
+```cpp
+uint16_t packet_length = *(t + 1);
+t = t + 2;
+void* packet = malloc(packet_length);
+memcpy(packet, t, packet_length);
+ethernet_handle_packet(packet, packet_length);
+```
+
+`packet_length` comes straight from the receive-descriptor status word the
+NIC just DMA'd into `rx_buffer` — untrusted hardware/DMA data, used
+unchecked as both a `malloc()` size and a `memcpy()` length. The real
+allocation backing `rx_buffer` is `RX_BUFFER_SIZE + 1500 + 16` (~9.7KB, see
+the receive-ring section above), but `packet_length` is a full `uint16_t`
+and can be as large as 65535. A garbage or corrupted length — this is a
+well-documented RTL8139 erratum; several reference drivers linked at the
+top of this file explicitly special-case a `0xFFFF` length as "the card
+needs a reset" — makes `memcpy()` read tens of kilobytes past the end of
+`rx_buffer` into whatever heap memory follows it, then hands that
+out-of-bounds data to `ethernet_handle_packet()` to be parsed as a real
+frame and potentially routed onward through ARP/IP handling. That's a
+heap-OOB-read/info-leak shape, not just a crash risk, and there is
+currently no clamp (e.g. against `RX_BUFFER_SIZE` or a realistic max frame
+size) anywhere on this path.
+
+Separately, and lower severity: per the RTL8139 datasheet the length field
+includes the trailing 4-byte hardware CRC, which reference drivers
+subtract before treating it as frame length. This driver never subtracts
+it, so every call is already handing `ethernet_handle_packet()` a length
+4 bytes too long. Traced whether this currently matters:
+`AddressResolutionProtocol::handlePacket()` (`mods/dev/net/arp.cpp`)
+never checks its `len` argument against an expected size, and
+`InternetProtocol::handlePacket()` (`mods/dev/net/ip.cpp`) doesn't even
+take a frame-level length parameter — it derives its own from the IP
+header's internal `length` field instead. So today this is latent, not
+actively wrong, but it's still a real correctness bug that would corrupt
+parsing the moment any handler on this path starts trusting the length
+it's given.
+
+### 3. Missing `malloc()` NULL-checks on the receive and send paths
+
+`RTL8139_RECEIVE_PACKET()`'s `packet` (above) and `ethernet_send_packet()`'s
+`frame` (`struct ethernet_frame* frame = (struct ethernet_frame*)malloc(...)`)
+are both used immediately (`memcpy`, `frame->src_mac_addr`, ...) with no
+check that `malloc()` actually returned non-NULL. Under memory pressure
+either path NULL-derefs instead of dropping the packet/send gracefully —
+same bug class as `fseek()`'s missing `node` check (`docs/TODO.md` Priority
+1, item 8), just not yet applied here.
+
+### 4. Receive/transmit hardware errors are invisible to the driver
+
+`RTL8139_INIT()` programs the Interrupt Mask Register with
+`outw(NIC.ioaddr + 0x3C, 0x0005)` — `ROK | TOK` only. The RTL8139 also
+defines `RER` (Receive Error, bit 1) and `TER` (Transmit Error, bit 3),
+both `#define`d in `rtl8139.h` but never included in the mask, and
+`RTL8139_HANDLER()`'s early-out (`if ((status & 0x0005) == 0) return;`)
+and its final acknowledge (`outw(..., status & 0x0005)`) both hard-code
+the same two-bit mask. A real receive or transmit error on the wire (bad
+CRC, FIFO overflow, etc.) never raises an interrupt, is never logged, and
+is never acknowledged — the driver has no way to notice or recover from
+an erroring or wedged NIC. Not fixed here since it's a design choice
+(what to do about a hardware error) as much as a bug, but worth deciding
+deliberately rather than by omission.
+
+**Not a bug, flagged for maintainers anyway:** `RTL8139_INIT()` enables PCI
+bus mastering with `pciConfigWriteWord(bus, device, function, 4, command_port
+| TOK)` — reusing the `TOK` constant (`1 << 2`, "Transmit OK" ISR bit) for
+the PCI Command register's Bus Master Enable bit purely because they
+happen to share bit position 2. Correct today, but a landmine of the same
+shape as this project's already-tracked `KERNEL_LOCATION` triple-definition
+issue (`docs/TODO.md`, Miscellaneous): renumbering `TOK` for its actual ISR
+meaning would silently break bus-mastering enablement here with no build
+error.
+
+The already-tracked mainline/IRQ race on `NICDevice` fields (`tx_current`,
+etc. — `docs/TODO.md`, "Concurrency gaps beyond Phase 0") still applies and
+isn't re-documented here.
 
 ---
 

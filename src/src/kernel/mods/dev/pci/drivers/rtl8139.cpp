@@ -102,6 +102,10 @@ void ethernet_handle_packet(ethernet_frame* packet, int len) {
 void RTL8139_RECEIVE_PACKET() {
     // serial_write_string("\n[RTL8139] Packet Recieved!\n", false, NONE);
     uint16_t * t = (uint16_t*)(NICDevice.rx_buffer + NICDevice.current_packet_ptr);
+    // See docs/DOCS.md ("mods/dev/pci/drivers/rtl8139.cpp -- audit: unvalidated
+    // lengths and unchecked allocations", findings 2-3) -- this length comes
+    // straight from DMA'd hardware data with no sanity check, and `packet`
+    // below is never NULL-checked.
     uint16_t packet_length = *(t + 1);
     t = t + 2;
     void* packet = malloc(packet_length);
@@ -115,6 +119,9 @@ void RTL8139_RECEIVE_PACKET() {
 }
 
 void RTL8139_SEND_PACKET(void* data, uint32_t len) {
+    // See docs/DOCS.md ("mods/dev/pci/drivers/rtl8139.cpp -- audit: unvalidated
+    // lengths and unchecked allocations", finding 1) -- `len` is caller-controlled
+    // and unbounded here, so this VLA can blow a task's whole kernel stack.
     unsigned char tx_buffer[len];
     memcpy(tx_buffer, data, len);
     outl(NICDevice.ioaddr + TSAD_array[NICDevice.tx_current], (uint32_t)tx_buffer);
@@ -196,7 +203,11 @@ void RTL8139_INIT(uint8_t bus, uint8_t device, uint8_t function) {
     while((inb(NIC.ioaddr + 0x37) & 0x10) != 0) {};
     outl(NIC.ioaddr + 0x30, (uint32_t)allocation.phys); // outl(NIC.ioaddr + 0x30, (uint32_t)NIC.rx_buffer);
     outl(NIC.ioaddr + 0x44, RCR_DEFAULT);
-    outl(NIC.ioaddr + 0x40, TXCFG_DEFAULT); 
+    outl(NIC.ioaddr + 0x40, TXCFG_DEFAULT);
+    // ROK | TOK only -- RER/TER are never unmasked, so RTL8139_HANDLER() never
+    // sees a hardware receive/transmit error. See docs/DOCS.md ("mods/dev/pci/
+    // drivers/rtl8139.cpp -- audit: unvalidated lengths and unchecked
+    // allocations", finding 4).
     outw(NIC.ioaddr + 0x3C, 0x0005);
     outb(NIC.ioaddr + 0x37, 0x0C);
     irq_install_handler((int)(pciConfigReadWord(bus, device, function, 0x3C) & 0xFF), RTL8139_HANDLER);
@@ -207,6 +218,8 @@ void RTL8139_INIT(uint8_t bus, uint8_t device, uint8_t function) {
 
 int ethernet_send_packet(uint8_t* dst_mac_addr, uint8_t * data, int len, uint16_t protocol) {
     // printf("%d", len);
+    // See docs/DOCS.md ("mods/dev/pci/drivers/rtl8139.cpp -- audit: unvalidated
+    // lengths and unchecked allocations", finding 3) -- `frame` is never NULL-checked.
     struct ethernet_frame* frame = (struct ethernet_frame*)malloc(sizeof(struct ethernet_frame) + len);
     void* frame_data = (void*)frame + sizeof(struct ethernet_frame);
     // Get source mac address from network card driver

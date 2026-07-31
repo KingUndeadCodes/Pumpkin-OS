@@ -45,14 +45,27 @@ void Slider::draw(Surface* surface, int thickness) const {
     // radius = trackHeight/2 gives the track fully-rounded (pill-shaped) ends.
     draw_rounded_rect_fill(surface, bx, trackY, bw, trackHeight, trackHeight / 2, SLIDER_COLOR_TRACK);
     int thumbX = slider_thumb_x(this);
-    int fillWidth = (thumbX + thumbSize / 2) - bx;
-    if (fillWidth > 0) {
+    // Only fill once value is actually above min -- at value == min the thumb
+    // center sits at trackStart (bx + thumbSize/2), so "(thumbX + thumbSize/2)
+    // - bx" has an inherent floor of thumbSize/2, never 0, and always leaked a
+    // sliver of fill color under the thumb even at the true minimum. Gating on
+    // value > min is what keeps the fill from drawing at all in that case.
+    int fillWidth = 0;
+    if (this->value > this->min) {
+        fillWidth = (thumbX + thumbSize / 2) - bx;
         if (fillWidth > bw) fillWidth = bw;
+    }
+    if (fillWidth > 0) {
         draw_rounded_rect_fill(surface, bx, trackY, fillWidth, trackHeight, trackHeight / 2, SLIDER_COLOR_FILL);
     }
-    int thumbInset = thumbSize - thickness * 2;
-    if (thumbInset < 1) thumbInset = 1;
-    draw_rounded_rect_fill(surface, thumbX + thickness, by + thickness, thumbInset, thumbInset, thumbInset / 2, SLIDER_COLOR_THUMB);
+    // Unlike Button/Checkbox's border-then-inset-fill two-layer draw, the thumb
+    // has no separate border color to justify a `thickness`-inset second layer
+    // -- drawing it that way (as this used to) left a thickness-wide gap between
+    // the ball and its own thumbSize footprint, exposing the track's rounded cap
+    // underneath at the very min/max ends instead of the ball covering it flush.
+    // One draw at the full footprint fixes that.
+    (void)thickness;
+    draw_rounded_rect_fill(surface, thumbX, by, thumbSize, thumbSize, thumbSize / 2, SLIDER_COLOR_THUMB);
 };
 
 bool Slider::onMouse(int px, int py, unsigned char buttons, unsigned char pressedEdge) {
