@@ -128,6 +128,11 @@ int WindowManager::remove(window_ref_t ref) {
 void WindowManager::focus(window_ref_t ref) {
     Window* window = this->get(ref);
     if (window == nullptr) return;
+    // Avoid a stale hover glyph surviving on a window that just lost focus and
+    // won't see handleMouse() again until it's focused again.
+    if (this->focusedWindow != nullptr && this->focusedWindow != window) {
+        this->focusedWindow->titleBar.setHoveredButton(-1);
+    }
     this->focusedWindow = window;
     if (this->zOrder != NULL) {
         zOrderRemove(this->zOrder, &this->zOrderCount, ref);
@@ -299,15 +304,18 @@ bool WindowManager::handleMouseEvent(int x, int y, int dx, int dy, unsigned char
             const int rectY = focused->offsetY;
             const int width = focused->width;
             const int height = focused->height;
-            if (x >= rectX && x <= (rectX + width)) {
-                // Check vertical boundaries (assuming screen coordinates where Y goes down)
-                if (y >= rectY && y <= (rectY + height)) {
-                    const int _x = x - rectX;
-                    const int _y = y - rectY;
-                    if (focused->handleMouse(_x, _y, dx, dy, buttons, pressedEdge)) {
-                        markDirty({ rectX, rectY, width, height });
-                    }
+            bool inside = x >= rectX && x <= (rectX + width) && y >= rectY && y <= (rectY + height);
+            if (inside) {
+                const int _x = x - rectX;
+                const int _y = y - rectY;
+                if (focused->handleMouse(_x, _y, dx, dy, buttons, pressedEdge)) {
+                    markDirty({ rectX, rectY, width, height });
                 }
+            } else if (focused->titleBar.setHoveredButton(-1)) {
+                // Pointer left the focused window entirely -- without this, a glyph
+                // shown by the hover above could stay drawn indefinitely once the
+                // mouse moves off the titlebar to somewhere handleMouse() never sees.
+                markDirty({ rectX, rectY, width, height });
             }
         }
     }

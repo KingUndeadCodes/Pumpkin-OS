@@ -1608,6 +1608,80 @@ until `MessageBox` later adopted a real close button of its own, which
 made that corner non-draggable again -- this time correctly, since it
 now has a real button living there.
 
+### Visual refresh: hover-only button glyphs, centered title — DONE (2026-07-31)
+
+User feedback, prompted by a mockup image: the yellow/green dots reading
+as pure decoration (see "not yet wired to anything" above) looked wrong
+even before minimize/maximize get real behavior, and the title sitting
+left-aligned right after the icon looked off-balance compared to a real
+macOS title bar, where the title centers in the whole band independent
+of the traffic lights.
+
+Fixed both. No click-handling change (`closeButtonContains()` still only
+tests the red slot):
+
+1. **Button glyphs, shown on hover only** (first landed always-visible,
+   then narrowed to hover-only per follow-up feedback in the same
+   session). A tiny new free function,
+   `draw_titlebar_button_glyph(surface, cx, cy, kind, color)` in
+   `titlebar.cpp`, plots an `x`/`-`/`+` as a handful of direct
+   `surface_draw_pixel()` calls (radius-3 from center, well inside the
+   radius-7 dot) -- there's no line primitive on `Surface` to reach for,
+   same idiom `headers/cursor.h`'s pixel-array cursors already use. Each
+   glyph is a dark tint of its own dot's hue
+   (`CLOSE_BUTTON_GLYPH`/`MINIMIZE_BUTTON_GLYPH`/`MAXIMIZE_BUTTON_GLYPH`).
+   `draw_title_bar()` only draws a given slot's glyph when
+   `titleBar.hoveredButton()` matches it.
+
+   Hover tracking is new state on `TitleBar` (`_hoveredButton`, -1/0/1/2),
+   driven by two new methods: `buttonAt(x, y)` generalizes the existing
+   `closeButtonContains()` hit-test to all three slots (used for hover
+   only -- minimize/maximize still aren't clickable), and
+   `setHoveredButton(which)` returns whether the value actually changed,
+   so callers know whether the title band needs recompositing at all (a
+   hover glyph is the first thing in this codebase where the title bar's
+   *appearance* depends on live mouse position, not just click state, so
+   this plumbing didn't exist before). `Window::handleMouse()` updates it
+   on every mouse event before its existing close-button branch, and now
+   returns `true` (triggering a recomposite) whenever the hover state
+   changed, in addition to the existing "close button clicked" case.
+   Two edge cases needed explicit handling, since `handleMouse()` only
+   ever runs on the *focused* window while the pointer is inside its
+   rect: `WindowManager::handleMouseEvent()`'s non-dragging branch now
+   clears hover (and marks the old rect dirty) when the pointer leaves
+   the focused window's bounds entirely, and `WindowManager::focus()`
+   clears hover on whichever window was previously focused, so a glyph
+   can't get stuck showing on a window the mouse has left or that just
+   lost focus.
+2. **Centered title.** `draw_title_bar()` now tries centering the title
+   in the *full* band (`t` to `windowWidth - t`) first, matching real
+   macOS behavior where the title ignores the traffic lights unless it
+   would actually collide with them. Only falls back to the old
+   left-aligned-after-buttons position if the centered placement would
+   start before `contentX` (i.e. would run under the buttons/icon) --
+   at that point it's exactly the previous behavior, availableWidth clamp
+   and all, so the no-negative-width fix documented above still applies
+   unchanged.
+
+Traced by hand against all three real call sites rather than guessing:
+`FileManager` (691px wide, icon + buttons, `textScale=4`) and
+`WidgetDemo` (380px, no icon, `textScale=2`) both center cleanly, well
+clear of their button/icon zones. `MessageBox` (500px, narrower, with
+icon) is the one case where the centered position (~x118) would land
+*before* its button zone ends (~x129) -- confirmed it correctly falls
+back to the original left-aligned placement instead of overlapping, so
+this is a pure improvement with no regression for the narrowest window
+in the codebase.
+
+Not boot-tested this session -- headless QEMU's monitor `sendkey ret`
+isn't registering at the real-mode boot menu in this environment (a
+pre-existing snag unrelated to this change; arrow-key navigation there
+works fine, only Enter doesn't). Verified instead by hand-tracing the
+exact integer arithmetic (`charAdvance`, `contentX`, `drawX`,
+`availableWidth`) against each app's real `width`/`thickness`/`textScale`
+values above. Worth a real screenshot to confirm the next time boot
+verification is available.
+
 ---
 
 ## `mods/core/wingman/apps/message/message.h` / `mods/core/wingman/apps/message/message.cpp` — `MessageBox` close button and title

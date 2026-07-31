@@ -62,6 +62,12 @@ bool Window::handleKeyboard(char key, bool shift, bool meta, unsigned char scanc
 }
 
 bool Window::handleMouse(int x, int y, int dx, int dy, unsigned char buttons, unsigned char pressedEdge) {
+    // Which of close/minimize/maximize (if any) the pointer is over right now --
+    // drives the hover-only glyph in draw_title_bar(). A change here means the
+    // title band needs recompositing even though nothing else about the window
+    // did, so it's checked before the close-button early-return below, not folded
+    // into it.
+    bool hoverChanged = titleBar.setHoveredButton(titleBar.buttonAt(x, y));
     // Intercepted before the delegate ever sees it -- a click here should never also register on window content.
     if (titleBar.closeButtonContains(x, y)) {
         set_cursor_id(2);
@@ -71,8 +77,8 @@ bool Window::handleMouse(int x, int y, int dx, int dy, unsigned char buttons, un
             if (onCloseRequested != nullptr) onCloseRequested(closeUserdata);
             return true;
         }
-        return false;
+        return hoverChanged;
     }
-    if (mouseDelegate != nullptr) return mouseDelegate->onMouseEvent(x, y, dx, dy, buttons, pressedEdge);
-    return false;
+    if (mouseDelegate != nullptr) return mouseDelegate->onMouseEvent(x, y, dx, dy, buttons, pressedEdge) || hoverChanged;
+    return hoverChanged;
 }

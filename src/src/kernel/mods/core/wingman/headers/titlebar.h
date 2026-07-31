@@ -33,6 +33,18 @@ class TitleBar {
         bool closeButtonContains(int x, int y) const;
         // Width of the whole close/minimize/maximize zone -- keeps it out of the window's draggable area.
         int closeButtonZoneWidth() const;
+        /// @return Which of the close(0)/minimize(1)/maximize(2) slots window-local
+        /// point (x, y) falls within, or -1 for none. See docs/DOCS.md ("mods/core/
+        /// wingman/headers/titlebar.h / mods/core/wingman/window.h -- TitleBar owned
+        /// by Window") for why minimize/maximize get a hover hit-test at all despite
+        /// not being clickable yet.
+        int buttonAt(int x, int y) const;
+        /// Sets which slot (see buttonAt()) is currently hovered, or -1 for none.
+        /// @return Whether this actually changed the hover state -- callers use this
+        /// to decide whether the title band needs recompositing.
+        bool setHoveredButton(int which);
+        /// @return The slot currently hovered per the last setHoveredButton() call, or -1.
+        int hoveredButton() const;
     private:
         friend void draw_title_bar(Surface* surface, int windowWidth, const TitleBar& titleBar, const char* title);
     private:
@@ -44,6 +56,7 @@ class TitleBar {
         int _textScale = 2;
         bool _hasCloseButton = false;
         bool _hasIcon = false;
+        int _hoveredButton = -1;
 };
 
 // Renders the band, buttons, icon, and title text; a friend of TitleBar so it can read the private fields configure() set.
