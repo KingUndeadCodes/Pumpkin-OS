@@ -14,7 +14,11 @@
 // -- rounded window corners") for why they have to match exactly: the
 // in-Surface border draws the curve itself, the compositor clip just lets
 // the real desktop background show through the four true corner pixels.
-#define WINGMAN_WINDOW_CORNER_RADIUS 10
+// Tightened from 10 -- see docs/DOCS.md ("mods/core/wingman/apps -- sharper
+// window chrome: 4px radius, opaque edge, no gradient") -- a smaller radius
+// reads as more precise/geometric, in line with feedback that the softer,
+// more-rounded look (plus its gradient highlight) read as too soft overall.
+#define WINGMAN_WINDOW_CORNER_RADIUS 4
 
 // Always-on 1px edge every window draws around itself, focused or not --
 // distinct from the focus-only drop shadow, which signals which window is
@@ -33,7 +37,12 @@
 // existing per-pixel blend() when this window gets composited -- unlike the
 // shadow, which paints directly onto the already-final screen buffer and
 // needed a manual per-pixel blend workaround instead (see manager.cpp).
-#define WINGMAN_WINDOW_EDGE_COLOR rgba(0, 0, 0, 150)
+// Fully opaque (was rgba(0,0,0,150)) -- see docs/DOCS.md ("mods/core/
+// wingman/apps -- sharper window chrome") -- a solid line reads crisper
+// than a translucent one; the AA fringe at the rounded corners still
+// blends correctly (blendAgainstUnder=false writes rgba(0,0,0,coverage)
+// there regardless of this color's own alpha).
+#define WINGMAN_WINDOW_EDGE_COLOR rgba(0, 0, 0, 255)
 
 static inline uint8_t rounded_corner_coverage(double dx, double dy, int radius) {
     double distance = sqrt(dx * dx + dy * dy);

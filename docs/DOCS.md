@@ -2267,6 +2267,41 @@ edge from the redesign above are unaffected, dragging a window across
 where a shadow used to fall leaves no artifacts (nothing to erase
 anymore), no serial errors.
 
+### Sharper window chrome: 4px radius, opaque edge, no gradient — DONE (2026-08-01)
+
+Explicit user direction, given before re-enabling the shadow: sharpen the
+design first. Presented three concrete directions as an HTML mockup
+(tighter radius + near-opaque edge; tighter radius + fully opaque edge, no
+gradient; a much sharper near-square option) -- user picked the middle
+one.
+
+Three changes, all in the direction of "more geometric/deliberate, less
+soft":
+- `WINGMAN_WINDOW_CORNER_RADIUS`: `10` -> `4`. Shared by the compositor's
+  corner clip and every app's own border/background rounding (`docs/DOCS.md`,
+  "rounded window corners"), so this one constant retunes every rounded
+  shape in the system at once, still guaranteed to match.
+- `WINGMAN_WINDOW_EDGE_COLOR`: `rgba(0, 0, 0, 150)` -> `rgba(0, 0, 0, 255)`
+  (fully opaque). No change needed to the AA/blend logic -- the corner
+  fringe pixels still go through the same `blendAgainstUnder=false` path
+  that writes `rgba(0, 0, 0, coverage)` regardless of the base color's own
+  alpha, so the curve anti-aliases correctly either way; only the flat,
+  fully-covered edge pixels change from a translucent to a solid line.
+- Removed the title band's 3-row gradient highlight entirely (added in the
+  previous "take two" pass) and darkened `COLOR_DIVIDER` from `0x55504f`
+  to `0x0a0908` -- a soft light-source fade is fundamentally the wrong
+  move when the ask is "sharper," and a near-black divider reads as a
+  more deliberate seam than the previous mid-gray one.
+
+Verified both visually and with raw pixel dumps: the window edge at a
+flat (non-corner) point reads exactly `(0, 0, 0)` against the desktop's
+`(11, 26, 28)`, a hard cutoff with no blended fringe, confirming the edge
+color really is fully opaque now and not just visually close to it. The
+corner curve is visibly tighter in a zoomed crop, and the `FileManager`/
+`WidgetDemo` unfocused-overlap seam (the original motivating case for the
+edge at all) remains clearly legible with the new opaque line. No serial
+errors.
+
 ---
 
 ## `mods/core/wingman/apps/message/message.h` / `mods/core/wingman/apps/message/message.cpp` — `MessageBox` close button and title

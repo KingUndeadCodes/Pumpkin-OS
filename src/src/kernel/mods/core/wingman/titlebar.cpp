@@ -12,15 +12,15 @@
 // (0x403a39), instead of the two sitting only ~19 apart in value and
 // reading as one flat, muddy surface.
 #define COLOR_TITLEBAR         0xFF211d1c
-#define COLOR_DIVIDER          0xFF55504f
+// Darkened from 0x55504f -- see docs/DOCS.md ("mods/core/wingman/apps --
+// sharper window chrome") -- a near-black divider reads as a crisp, deliberate
+// seam instead of a soft mid-gray line.
+#define COLOR_DIVIDER          0xFF0a0908
 #define COLOR_W                0xFFFFFFFF
-// A 3-row lightened fade at the top of the band, giving it a hint of a
-// light source instead of one completely flat fill -- see docs/DOCS.md
-// ("mods/core/wingman/apps -- window chrome redesign, take two: gradient
-// highlight and a softer two-layer shadow").
-#define COLOR_TITLEBAR_HIGHLIGHT_0 0xFF393534
-#define COLOR_TITLEBAR_HIGHLIGHT_1 0xFF2f2b2a
-#define COLOR_TITLEBAR_HIGHLIGHT_2 0xFF272322
+// The 3-row gradient highlight tried in the previous redesign pass is gone
+// -- see docs/DOCS.md ("mods/core/wingman/apps -- sharper window chrome") --
+// a soft light-source fade works against "sharp," which is what this pass
+// was explicitly asked for.
 
 // See docs/DOCS.md ("mods/core/wingman/headers/titlebar.h / mods/core/wingman/
 // window.h -- TitleBar owned by Window") for the macOS-comparison rationale.
@@ -148,20 +148,6 @@ void draw_title_bar(Surface* surface, int windowWidth, const TitleBar& titleBar,
     int radius = WINGMAN_WINDOW_CORNER_RADIUS - t;
     if (radius < 0) radius = 0;
     draw_rounded_rect_fill_corners(surface, t, t, windowWidth - 2 * t, titleBar._height - t, radius, COLOR_TITLEBAR, true, true, false, false);
-    // Subtle top-of-band highlight fade -- confined to the x-range outside
-    // the rounded corners (the flat top edge only) so it doesn't fight the
-    // corner AA the call above already resolved correctly; plain flat pixel
-    // rows, not another rounded shape, so there's no risk of the AA-collision
-    // bug documented above ("window chrome redesign").
-    {
-        int flatXStart = t + radius;
-        int flatXEnd = windowWidth - t - radius;
-        if (flatXEnd > flatXStart && titleBar._height - t >= 3) {
-            for (int x = flatXStart; x < flatXEnd; x++) surface_draw_pixel(surface, x, t, COLOR_TITLEBAR_HIGHLIGHT_0);
-            for (int x = flatXStart; x < flatXEnd; x++) surface_draw_pixel(surface, x, t + 1, COLOR_TITLEBAR_HIGHLIGHT_1);
-            for (int x = flatXStart; x < flatXEnd; x++) surface_draw_pixel(surface, x, t + 2, COLOR_TITLEBAR_HIGHLIGHT_2);
-        }
-    }
     for (int x = t; x < windowWidth - t; x++) surface_draw_pixel(surface, x, titleBar._height, COLOR_DIVIDER);
     int contentX = t + CLOSE_BUTTON_MARGIN;
     if (titleBar._hasCloseButton) {
