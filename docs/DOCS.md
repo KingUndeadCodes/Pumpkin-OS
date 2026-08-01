@@ -2267,6 +2267,17 @@ edge from the redesign above are unaffected, dragging a window across
 where a shadow used to fall leaves no artifacts (nothing to erase
 anymore), no serial errors.
 
+**Update, same day:** after the sharper redesign below, decided against
+re-enabling the shadow at all rather than fixing the dirty-rect gap --
+removed outright instead of leaving it disabled behind
+`WINGMAN_SHADOW_ENABLED`. Deleted `draw_window_shadow_layer()`, both
+`WINGMAN_SHADOW_*` constant blocks, and both `#if`/`#endif` guards in
+`composite()` (the dirty-rect-growth one and the per-window draw-call
+one); `window_corner_coverage()` stayed, since the compositor's own
+corner-clip in the main blit loop still uses it independently of the
+shadow. `docs/TODO.md`'s follow-up entry for the dirty-rect bug is now
+moot and was removed rather than left stale.
+
 ### Sharper window chrome: 4px radius, opaque edge, no gradient — DONE (2026-08-01)
 
 Explicit user direction, given before re-enabling the shadow: sharpen the
