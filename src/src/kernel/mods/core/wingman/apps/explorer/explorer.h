@@ -18,6 +18,7 @@
 #include "../../../fontman/fontman.h"
 #include "../../headers/draw.h"
 #include "../../headers/app.h"
+#include "../../headers/shapes.h"
 
 struct FileEntity {
     // struct FileEntity* children;

@@ -11,7 +11,7 @@ WidgetDemo::WidgetDemo(WindowManager* wm) : WingmanApp(wm) {
     this->offsetX = 500;
     this->offsetY = 120;
     this->padding = 10;
-    this->thickness = 3;
+    this->thickness = 2;
     this->button = new Button("Click Me", 0xFF605a59, [](void* userdata) {
         (void)userdata;
         serial_write_string("[WidgetDemo] Button clicked\n");
@@ -51,19 +51,24 @@ void WidgetDemo::redraw(void) {
     this->draw_widgets();
 };
 
+// Two-layer border+fill, same pattern Button/Checkbox use: a full-bounds
+// rounded rect in the border color, then a thickness-inset one in the
+// background color on top, leaving a thickness-wide rounded ring visible.
+// See docs/DOCS.md ("mods/core/wingman/manager.cpp -- rounded window
+// corners") for why this has to use the same radius as the compositor's
+// corner clip, not just look similar.
 void WidgetDemo::draw_border(void) {
-    for (int t = 0; t < thickness; t++) {
-        for (int x = 0; x < width; x++) surface_draw_pixel(this->window->surface, x, t, COLOR_W);
-        for (int x = 0; x < width; x++) surface_draw_pixel(this->window->surface, x, height - 1 - t, COLOR_W);
-        for (int y = 0; y < height; y++) surface_draw_pixel(this->window->surface, t, y, COLOR_W);
-        for (int y = 0; y < height; y++) surface_draw_pixel(this->window->surface, width - 1 - t, y, COLOR_W);
-    }
+    // blendAgainstUnder=false: this is the first thing drawn onto a fresh
+    // Surface, so its own corner pixels have nothing meaningful to blend
+    // against yet -- see docs/DOCS.md ("mods/core/wingman/headers/shapes.h
+    // -- draw_border()'s corner AA blended against the wrong color").
+    draw_rounded_rect_fill(this->window->surface, 0, 0, width, height, WINGMAN_WINDOW_CORNER_RADIUS, COLOR_W, false);
 };
 
 void WidgetDemo::draw_background(void) {
-    for (int y = thickness; y < height - thickness; y++) {
-        for (int x = thickness; x < width - thickness; x++) surface_draw_pixel(this->window->surface, x, y, COLOR_BG);
-    }
+    int radius = WINGMAN_WINDOW_CORNER_RADIUS - thickness;
+    if (radius < 0) radius = 0;
+    draw_rounded_rect_fill(this->window->surface, thickness, thickness, width - 2 * thickness, height - 2 * thickness, radius, COLOR_BG);
 };
 
 void WidgetDemo::draw_widgets(void) {

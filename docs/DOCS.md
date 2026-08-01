@@ -554,6 +554,28 @@ window's length), not `this->length` (the buffer's full length) --
 using the latter would place the caret past the widget's edge the moment
 scrolling kicks in.
 
+### Text left-inset collapsed to 2px after the border-thinning pass — DONE (2026-08-01)
+
+Reported via screenshot: the first character of typed/placeholder text sat
+almost flush against the field's left border, with barely any breathing
+room. Root cause: the text/caret start X and `textAreaWidth` were
+`bx + thickness * 2` / `bw - thickness * 4` -- riding on the border's
+`thickness` parameter as a stand-in for content padding, which happened to
+look fine back when `thickness` was `3` (6px inset) but collapsed to a
+cramped 2px the moment `thickness` dropped to `1` in the window-border-
+thinning pass (`docs/DOCS.md`, "Window border thinned from 3px to 1px").
+Border stroke width and content padding were never actually the same
+concept -- they just shared a variable by convenience until one of them
+changed independently of the other.
+
+Fixed by splitting them apart: a new `TEXTINPUT_TEXT_PADDING = 8`
+constant, unrelated to `thickness`, used for the text/caret start X and
+`textAreaWidth`'s margin. Verified two ways: the placeholder ("Type
+here...") now shows clear left padding in a zoomed screenshot, and typing
+real text ("hello", via QEMU monitor `sendkey` after a real mouse click to
+focus the field) confirms the fix applies to actual typed content, not
+just the placeholder path. No serial errors.
+
 ---
 
 ## `mods/core/wingman/widgets/button.cpp` — `Button` owns its own rendering/hit-test
@@ -1681,6 +1703,260 @@ exact integer arithmetic (`charAdvance`, `contentX`, `drawX`,
 `availableWidth`) against each app's real `width`/`thickness`/`textScale`
 values above. Worth a real screenshot to confirm the next time boot
 verification is available.
+
+### Headless boot-menu Enter-key issue resolved — `qemu-system-x86_64 -fda`, not `qemu-system-i386 -drive format=raw`
+
+Every prior boot-test attempt this session (this section and the two
+above it) used `qemu-system-i386 -drive format=raw,file=image.bin`.
+Arrow-key navigation at the real-mode boot menu worked fine there, but
+`sendkey ret`/`kp_enter`/raw `0x1c` never registered as a select, across
+many retries and a fresh boot each time -- blocking any actual boot-time
+screenshot for three separate changes in a row.
+
+Fixed (not by design, by matching the project's own `make run` target
+instead of a guessed invocation): `src/Makefile`'s `run` target uses
+`qemu-system-x86_64` (not `-i386`) and `-fda $(IMAGE)` (a floppy drive,
+not `-drive format=raw`, which BIOS treats as a hard disk). Switching to
+`qemu-system-x86_64 -m 256M -fda image.bin -display none -serial
+file:... -monitor unix:...,server,nowait` -- otherwise the same headless
+monitor-driven approach as before -- and `sendkey ret` selected
+"continue" on the very first try. Root cause not investigated further
+(floppy vs. hard-disk BIOS INT 13h/keyboard-buffer interaction inside
+SeaBIOS, most likely, but unconfirmed); the fix is simply to always
+match the project's own real `run` target's QEMU invocation for headless
+testing rather than a `-drive format=raw`/`-i386` guess.
+
+### Rounded window corners and corrected traffic-light spacing — DONE (2026-07-31)
+
+Follow-up to the hover-glyph/centered-title work above, from a design
+mockup: rounding the window itself (not just widgets, which already had
+`draw_rounded_rect_fill()`) and tightening up the traffic-light dot
+size/spacing to look less cramped.
+
+**Traffic lights** (`titlebar.cpp`): `CLOSE_BUTTON_RADIUS` 7 -> 6 and
+`CLOSE_BUTTON_MARGIN` 10 -> 16. `CLOSE_BUTTON_SIZE` (the per-button
+hit-test slot pitch, 20px) is untouched, so `buttonAt()` and
+`closeButtonContains()` needed no changes at all -- shrinking the dot
+within its existing slot is what opens up real visual gaps between dots
+instead of them nearly touching, and bumping the margin pushes the whole
+trio further from the window's left edge, closer to real macOS
+proportions.
+
+**Rounded corners** (`manager.cpp`): unlike widget corners, which are
+rounded by the widget's own draw code before ever reaching the
+compositor, a window's outer corners only exist as a shape *during*
+`WindowManager::composite()`'s blit of that window's `Surface` onto the
+desktop `Surface` -- there was no prior point where "this pixel is
+outside the window's rounded footprint" was even a meaningful question.
+New `window_corner_coverage(localX, localY, width, height, radius)`
+reuses `shapes.h`'s existing `rounded_corner_coverage()` AA math (the
+same helper `draw_rounded_rect_fill()`/`draw_circle_fill()` already use)
+against the *whole window's* bounds rather than a single widget's, and
+`composite(Rect dirty)`'s per-pixel blit loop now checks it before
+writing: full coverage blends normally, zero coverage skips the pixel
+entirely (leaving whatever `clearScreen(dirty)` already put there, i.e.
+the desktop background peeking through the rounded-off corner), partial
+coverage runs the normal `blend(src, dst)` result through a second pass,
+`ttf_blend_over(dst, blended, coverage)`, for anti-aliased edges. Radius
+is `WINGMAN_WINDOW_CORNER_RADIUS = 10`, applied uniformly to every
+window regardless of whether it has a title bar. Since this runs inside
+the existing dirty-rect blit loop rather than as a separate pass, it
+costs nothing extra outside the four small corner regions checked per
+window per composite.
+
+Boot-tested for real (see the QEMU invocation fix above) with QEMU
+monitor `screendump` + local zoomed crops: all three windows render
+visibly rounded corners with clean anti-aliasing, no serial errors.
+Dragged `WidgetDemo` to a new position and confirmed the rounding
+recomputes correctly at the new `offsetX`/`offsetY` (it's derived from
+the window's own local bounds every composite pass, not baked in once).
+Closed `WidgetDemo` via its close dot -- now smaller and better-spaced
+per the change above -- and confirmed the hit-test still lands correctly
+after the margin/radius constants changed, with `FileManager` recompositing
+cleanly underneath, rounded corners intact, no stale pixels.
+
+### Window border thinned from 3px to 1px — DONE (2026-07-31)
+
+`thickness` is one shared value per app, used for both the outer window
+border (each app's own `draw_border()`) and every widget's own
+border-then-inset-fill draw (`Button`/`Checkbox`/`TextInput`), plus the
+title bar's left inset -- so `FileManager`/`MessageBox`/`WidgetDemo`'s
+`this->thickness = 3;` all became `= 1;` together, rather than adding a
+second constant just for the outer border, to keep the window frame and
+its widgets' border weight visually consistent (the coupling was already
+deliberate, not incidental). Boot-tested: all three windows render a
+clean 1px hairline border with no artifacts, and `WidgetDemo`'s
+`Button`/`TextInput` still render crisp, clearly visible borders at the
+thinner weight -- confirmed via zoomed crops, not just a full screenshot.
+
+### The border itself wasn't actually curving — DONE (2026-07-31)
+
+User feedback on the corner-rounding + thin-border combination above: at
+1px thick, the border was drawn as a hard square rectangle inside each
+app's own `Surface` (the original `for (t=0;t<thickness;t++)` loops), and
+only the *composited* window as a whole got clipped to a rounded footprint
+in `WindowManager::composite()`. A thin straight border line sitting right
+at the very corner is almost entirely outside a radius-10 arc's covered
+region -- so near each corner the border didn't curve, it just vanished
+(clipped away by the compositor mask before ever reaching the screen),
+leaving a gap rather than a smooth arc. Confirmed by comparing zoomed
+corner crops before and after this fix: the "before" crop showed the
+border stopping short of the corner with nothing curving into it; the
+"after" crop shows a continuous white arc.
+
+Fixed by drawing the border (and background) as actual rounded rects
+inside each app's own `Surface`, using the exact same two-layer
+border-then-inset-fill pattern `Button`/`Checkbox` already use:
+`draw_border()` is now one `draw_rounded_rect_fill(surface, 0, 0, width,
+height, WINGMAN_WINDOW_CORNER_RADIUS, borderColor)` call (replacing the
+per-edge pixel loops), and `draw_background()` is one inset call at
+`radius = WINGMAN_WINDOW_CORNER_RADIUS - thickness` (clamped to 0) in the
+background color, drawn on top -- exactly mirroring how `Button` layers a
+border-color rect under a smaller fill-color rect. `FileManager`'s
+`frames` loop (always 1 in practice; nested frames were never exercised)
+keeps working the same way, just shrinking each frame's own radius by its
+padding inset instead of drawing square nested rings.
+
+The compositor-level clip from the section above is still needed and
+unchanged -- without it, the four true corner pixels (outside the
+in-`Surface` rounded shape entirely) would show whatever `Surface::clear()`
+left there rather than blending with the real desktop background. The two
+pieces do different jobs: the in-`Surface` rounded rect makes the border
+*stroke* itself curve; the compositor clip makes the curved shape's true
+corners transparent against whatever's behind the window. They have to
+use the same radius or the two curves wouldn't line up -- moved to a
+single shared `WINGMAN_WINDOW_CORNER_RADIUS` in `headers/shapes.h` (was a
+private `#define` duplicated only in `manager.cpp` before this) so that
+can't drift apart the way `KERNEL_LOCATION`'s three independent copies
+did (`docs/TODO.md`, Miscellaneous).
+
+Boot-tested (`qemu-system-x86_64 -fda`, see above): dragged `WidgetDemo`
+to a new position -- border curves correctly at the new location too, no
+artifacts, no serial errors. **Correction, same session:** the zoomed
+crop taken here was `WidgetDemo`'s corner both before and after this fix,
+which happens to have no icon (`hasIcon=false`) -- not `MessageBox`'s.
+The claim above that "all three windows' borders now visibly curve" was
+wrong; see the follow-up immediately below, caught by the user from a
+`MessageBox` corner screenshot showing a hard square corner despite this
+fix.
+
+### Every window's title band was still square -- `draw_title_bar()` repaints over the rounded top corners every composite pass — DONE (2026-07-31)
+
+The border/background rounding above only touched each app's own
+`draw_border()`/`draw_background()`. `draw_title_bar()` is a *separate*
+free function (`titlebar.cpp`) that `WindowManager::composite()` calls
+unconditionally on every composite pass, for every window, regardless of
+whether the app itself redrew anything -- and it painted the dark title
+band as a plain square rectangle (`COLOR_TITLEBAR` fill, flat
+double-`for` loop), with zero awareness of the window's rounded corners.
+Since it runs *after* the app's own drawing and repaints the top strip
+unconditionally, it overwrote whatever rounded shape the app's own
+`draw_background()` left there with a hard square, every single frame --
+on any window with a title bar, which is all of them. `WidgetDemo`'s
+corner (used for verification above, both before and after that fix)
+happened not to make this obvious in a casual glance because its
+traffic-light row is close to the very top edge; `MessageBox`'s
+larger 64px band with its icon made the hard square corner unmistakable
+in a zoomed screenshot, which is what caught this.
+
+Fixed the same way as the border fix above: `draw_title_bar()`'s band
+fill is now one `draw_rounded_rect_fill_corners(surface, t, t, windowWidth
+- 2*t, titleBar._height - t, radius, COLOR_TITLEBAR, true, true, false,
+false)` call -- rounding only the *top* two corners (`topLeft`/`topRight`
+true, `bottomLeft`/`bottomRight` false), since the band's bottom edge is
+an internal seam against the content area below it, not the window's
+true edge. `radius` is `WINGMAN_WINDOW_CORNER_RADIUS - t`, the same
+formula `draw_background()` uses, so the band's rounding lines up exactly
+with the border's at the true top corners.
+
+Re-verified by zooming into the *correct* window this time --
+`MessageBox` ("Information") specifically, at its actual screen position
+rather than assuming from a full screenshot -- plus `WidgetDemo` again for
+regression. Both now show a continuous curved arc at the top-left corner
+with no seam between the title band's rounding and the border's. No
+serial errors.
+
+### `draw_border()`'s corner AA blended against the wrong color — DONE (2026-08-01)
+
+User feedback on a zoomed corner screenshot: "the corners look good in
+shape but the color is just, off." Correct call -- the curve's *shape*
+was right (radius matched everywhere per the fixes above), but its color
+at partial-coverage fringe pixels was wrong.
+
+Root cause: `Surface`'s constructor clears every pixel to `rgba(0, 0, 0,
+0)` -- fully transparent, but with the RGB channel bits sitting at plain
+`0,0,0` (black). `draw_rounded_rect_fill_corners()`'s AA path reads
+`under = surface->getPixel(px, py)` and blends the new color over it via
+`ttf_blend_over()`, which reads `under`'s raw RGB bits directly and
+ignores its alpha channel entirely -- correct when something meaningful
+is already drawn there (which is true for nearly every other call site:
+a widget's fill color blending over its own already-drawn border, or a
+window's title band/background blending over its own already-drawn
+border), but wrong for `draw_border()`'s own outer rounded rect, which is
+the *first* thing drawn onto a freshly-created `Surface`. Its AA fringe
+pixels were blending white against opaque black instead of against
+nothing, baking in a wrong, fully-opaque gray -- and since `blend()`
+(`manager.cpp`) treats any `srcA == 0xFF` pixel as fully opaque and never
+looks past it, the compositor's own corner-coverage clip (which does
+have the real desktop color to blend against) never got a chance to fix
+it; it just re-blended the *already-wrong* gray against the desktop
+using a second, independent coverage value.
+
+Fixed by giving `draw_rounded_rect_fill_corners()`/`draw_rounded_rect_fill()`
+a new `blendAgainstUnder` parameter (default `true`, so every existing call
+site -- `Button`, `Checkbox`, `TextInput`, the window's own background/title-
+band insets -- is unchanged and still correct, since blending against
+already-drawn content is what they actually want). When `false`, a
+partial-coverage pixel is written directly as `rgba(R, G, B, coverage)` --
+the request color at the coverage-derived alpha, no read of what's
+underneath -- so the pixel stored on the `Surface` is a genuinely
+translucent border-white, which the compositor's `blend()` (which *does*
+respect a non-`0xFF` alpha) can then blend correctly against whatever's
+really behind the window. Each app's `draw_border()` now passes
+`blendAgainstUnder=false` on its outermost rounded-rect call only (`k==0`
+for `FileManager`'s frame loop, unconditionally for `MessageBox`/
+`WidgetDemo`, which don't have nested frames) -- every other rounded-rect
+call in the codebase is untouched.
+
+Verified by dumping raw RGB values from a fresh boot screenshot at both a
+top-left (`MessageBox`) and top-right (`WidgetDemo`) corner: a clean,
+monotonic gradient from the desktop's `(11,26,28)` teal through
+intermediate blend values up to solid `(255,255,255)` white, with no
+gray/muddy intermediate tone and no isolated stray pixel. No serial
+errors.
+
+### `thickness` bumped 1px -> 2px -- the two AA rings had no room to breathe — DONE (2026-08-01)
+
+User's own follow-up, correctly guessed as speculation before confirming
+it: at `thickness=1`, the outer border's rounded rect (radius `R`) and the
+inner background's rounded rect (radius `R-1`) have their anti-aliased
+transition bands sitting *directly adjacent* to each other at the curve --
+outer coverage reaches 255 only at distance <= `R-0.5`, inner coverage
+reaches 0 only at distance >= `(R-1)+0.5` = `R-0.5`. Those are the *same*
+threshold, so there's no pixel distance where a corner pixel is
+unambiguously "pure border, untouched by the inner fill's own AA" -- the
+two 1px-wide AA bands butt against each other with zero margin, so single
+pixels right at the curve could get meaningfully affected by both AA
+passes at once (compounding with the alpha-preservation fix above), never
+landing on a clean, fully-resolved border color.
+
+Confirmed by raw pixel dump before/after: at `thickness=1`, the diagonal
+of the curve never showed two consecutive full `(255,255,255)` pixels --
+every "white" pixel was still adjacent to a partial-blend one on both
+sides. At `thickness=2` (`R-0.5` outer threshold vs. `(R-2)+0.5` inner
+threshold -- a full 1-unit gap now), the same diagonal shows genuine
+runs of consecutive pure white, e.g. row 102 in a fresh dump: `...
+90,101,101 | 255,255,255 | 255,255,255 | 176,173,173 ...` -- an
+unambiguous solid border color sitting between two independently-resolved
+AA transitions, not a single contested pixel doing both jobs at once.
+
+Changed all three apps' `this->thickness` from `1` to `2` (still much
+thinner than the original `3` from before the "make the border very thin"
+request -- see "Window border thinned from 3px to 1px" above). Reverified
+full desktop screenshot: `Button`/`TextInput`/`Checkbox` borders and the
+window frame all still read as a clean, thin (not the old heavy 3px) line,
+with a visibly crisper, more solid-looking curve at every corner. No
+serial errors.
 
 ---
 

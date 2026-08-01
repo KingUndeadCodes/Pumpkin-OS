@@ -7,6 +7,15 @@
 
 // Shared rounded-corner helper -- avoids duplicating this AA math in every widget's own border loop.
 
+// Radius each app's draw_border()/draw_background() round their outer window
+// shape by, and the radius WindowManager::composite() clips the composited
+// window to. Shared here (not duplicated as separate constants) so the two
+// can never drift apart -- see docs/DOCS.md ("mods/core/wingman/manager.cpp
+// -- rounded window corners") for why they have to match exactly: the
+// in-Surface border draws the curve itself, the compositor clip just lets
+// the real desktop background show through the four true corner pixels.
+#define WINGMAN_WINDOW_CORNER_RADIUS 10
+
 static inline uint8_t rounded_corner_coverage(double dx, double dy, int radius) {
     double distance = sqrt(dx * dx + dy * dy);
     double edge = (double)radius - distance + 0.5; // 1px-wide AA band at the arc boundary
@@ -16,7 +25,22 @@ static inline uint8_t rounded_corner_coverage(double dx, double dy, int radius) 
 }
 
 // See docs/DOCS.md ("mods/core/wingman/headers/shapes.h -- per-corner rounding") for why this takes 4 corner flags instead of always rounding all 4.
-static inline void draw_rounded_rect_fill_corners(Surface* surface, int x, int y, int w, int h, int radius, color_t color, bool topLeft, bool topRight, bool bottomLeft, bool bottomRight) {
+//
+// `blendAgainstUnder` (default true) controls how a partial-coverage AA
+// fringe pixel gets written. True (the normal case -- every existing call
+// site before this parameter was added) blends `color` over whatever's
+// already on the surface at that pixel, same as before -- correct when
+// something meaningful is already there (a widget's border color under its
+// inset fill, a window's border under its title band). False instead writes
+// `color` at `coverage` alpha directly, with no read of what's underneath --
+// needed for the *first* rounded shape drawn onto a freshly-created Surface
+// (an app's own draw_border(), the very outermost shape), where "under" is
+// still Surface's initial rgba(0,0,0,0) and blending against it produces a
+// wrong, opaque, blended-toward-black fringe instead of a properly
+// translucent edge for the real compositor to finish blending later against
+// the actual desktop. See docs/DOCS.md ("mods/core/wingman/headers/
+// shapes.h -- draw_border()'s corner AA blended against the wrong color").
+static inline void draw_rounded_rect_fill_corners(Surface* surface, int x, int y, int w, int h, int radius, color_t color, bool topLeft, bool topRight, bool bottomLeft, bool bottomRight, bool blendAgainstUnder = true) {
     if (w <= 0 || h <= 0) return;
     if (radius > w / 2) radius = w / 2;
     if (radius > h / 2) radius = h / 2;
@@ -39,6 +63,10 @@ static inline void draw_rounded_rect_fill_corners(Surface* surface, int x, int y
             if (coverage == 0) continue;
             int px = x + col, py = y + row;
             if (coverage == 255) { surface->putPixelUnsafe(px, py, color); continue; }
+            if (!blendAgainstUnder) {
+                surface->putPixelUnsafe(px, py, rgba(COLOR_R(color), COLOR_G(color), COLOR_B(color), coverage));
+                continue;
+            }
             color_t under = surface->getPixel(px, py);
             surface->putPixelUnsafe(px, py, ttf_blend_over(under, color, coverage));
         }
@@ -46,8 +74,8 @@ static inline void draw_rounded_rect_fill_corners(Surface* surface, int x, int y
 }
 
 // All four corners rounded -- the common case; draw_rounded_rect_fill_corners() is for the rest.
-static inline void draw_rounded_rect_fill(Surface* surface, int x, int y, int w, int h, int radius, color_t color) {
-    draw_rounded_rect_fill_corners(surface, x, y, w, h, radius, color, true, true, true, true);
+static inline void draw_rounded_rect_fill(Surface* surface, int x, int y, int w, int h, int radius, color_t color, bool blendAgainstUnder = true) {
+    draw_rounded_rect_fill_corners(surface, x, y, w, h, radius, color, true, true, true, true, blendAgainstUnder);
 }
 
 // See docs/DOCS.md ("mods/core/wingman/headers/shapes.h -- draw_circle_fill()"),

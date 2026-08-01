@@ -7,6 +7,7 @@
 #include "../../headers/window.h"
 #include "../../headers/surface.h"
 #include "../../headers/manager.h"
+#include "../../headers/shapes.h"
 #include "../../headers/widgets/button.h"
 #include "../../headers/widgets/textinput.h"
 #include "../../headers/widgets/checkbox.h"

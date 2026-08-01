@@ -1,5 +1,6 @@
 #include "./headers/manager.h"
 #include "./headers/types.h"
+#include "./headers/shapes.h"
 
 #include "../../dev/serial/serial.h"
 #include "../../dev/pit/pit.h"
@@ -7,6 +8,27 @@
 // Height of the draggable band across a window's top edge. See docs/DOCS.md ("window dragging").
 #define WINGMAN_DRAG_HANDLE_HEIGHT 30
 #define WINGMAN_DRAG_REDRAW_INTERVAL_MS 33
+// WINGMAN_WINDOW_CORNER_RADIUS lives in headers/shapes.h, shared with each
+// app's draw_border()/draw_background() -- see docs/DOCS.md ("mods/core/
+// wingman/manager.cpp -- rounded window corners").
+
+// Coverage (0-255) for compositing a window pixel at local (x, y) within a
+// width x height window, rounding all four corners by radius -- same AA math
+// as shapes.h's rounded_corner_coverage(), just against the *whole window's*
+// bounds during blit rather than a single widget's.
+static inline uint8_t window_corner_coverage(int localX, int localY, int width, int height, int radius) {
+    if (radius <= 0) return 255;
+    if (radius > width / 2) radius = width / 2;
+    if (radius > height / 2) radius = height / 2;
+    bool nearLeft = localX < radius;
+    bool nearRight = localX >= width - radius;
+    bool nearTop = localY < radius;
+    bool nearBottom = localY >= height - radius;
+    if (!((nearTop || nearBottom) && (nearLeft || nearRight))) return 255;
+    double cx = nearLeft ? (double)radius : (double)(width - radius);
+    double cy = nearTop ? (double)radius : (double)(height - radius);
+    return rounded_corner_coverage((localX + 0.5) - cx, (localY + 0.5) - cy, radius);
+}
 
 color_t blend(color_t src, color_t dst) {
     uint8_t srcA = COLOR_A(src);
@@ -194,14 +216,19 @@ void WindowManager::composite(Rect dirty) {
         if (rect_empty(region)) continue;
         // Must run after the dirty-rect check above, or every pass redraws every window's title band.
         draw_title_bar(surface, window->width, window->titleBar, window->title);
+        const int windowWidth = surface->getWidth();
+        const int windowHeight = surface->getHeight();
         for (int screenY = region.y; screenY < region.y + region.h; screenY++) {
             int localY = screenY - window->offsetY;
             int rowBase = screenY * screenWidth;
             for (int screenX = region.x; screenX < region.x + region.w; screenX++) {
                 int localX = screenX - window->offsetX;
+                uint8_t cornerCoverage = window_corner_coverage(localX, localY, windowWidth, windowHeight, WINGMAN_WINDOW_CORNER_RADIUS);
+                if (cornerCoverage == 0) continue;
                 color_t src = surface->getPixel(localX, localY);
                 color_t dst = this->screen->pixels[rowBase + screenX];
-                this->screen->pixels[rowBase + screenX] = blend(src, dst);
+                color_t blended = blend(src, dst);
+                this->screen->pixels[rowBase + screenX] = (cornerCoverage == 255) ? blended : ttf_blend_over(dst, blended, cornerCoverage);
             }
         }
     }

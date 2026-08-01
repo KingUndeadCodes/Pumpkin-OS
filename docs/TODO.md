@@ -614,6 +614,24 @@ it's revisited.
 
 ## Recently completed
 
+### Rounded window corners, traffic-light spacing, hover-only titlebar glyphs, centered title — DONE (2026-07-31)
+
+Made the Wingman window chrome look more macOS-like across a few small
+follow-up passes in the same session: title text centers in the full
+band instead of left-aligning after the icon; the yellow/green
+minimize/maximize dots show an `x`/`-`/`+` glyph on hover only (not
+always-visible, and not clickable yet -- see below); traffic-light dots
+shrank and gained real spacing/margin; and window corners are now
+rounded at composite time, not just widget corners. Also resolved a
+recurring headless-QEMU boot-menu blocker (`qemu-system-x86_64 -fda`,
+not `qemu-system-i386 -drive format=raw`) that had prevented real
+boot-test verification for the previous few sessions' visual changes.
+See `docs/DOCS.md` ("mods/core/wingman/headers/titlebar.h / mods/core/
+wingman/window.h -- TitleBar owned by Window" section's follow-ups, and
+"mods/core/wingman/manager.cpp -- rounded window corners") for the full
+writeup. Minimize/maximize are still not wired to any actual behavior
+-- that's the natural next step here if it's wanted.
+
 ### Interaction state moved from `wingman.cpp` globals into `WindowManager` — DONE (2026-07-31)
 
 `wingman.cpp` owned drag state (`draggingWindow`/`dragOffsetX`/`dragOffsetY`/

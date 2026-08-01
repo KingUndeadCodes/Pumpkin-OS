@@ -111,7 +111,7 @@ FileManager::FileManager(WindowManager* wm) : WingmanApp(wm) {
     this->offsetY = 384 - (this->height / 2);
     this->padding = 10;
     this->frames = 1;
-    this->thickness = 3;
+    this->thickness = 2;
     this->currentSelection = 0;
     this->window = new Window(width, height, offsetX, offsetY, "File Manager");
     this->window->titleBar.configure(
@@ -141,19 +141,31 @@ void FileManager::redraw(uint8_t description = 0b00111000) {
     if ((description >> 3) & 1) this->draw_options();
 };
 
+// Two-layer border+fill per frame, same pattern Button/Checkbox use: a
+// full-bounds rounded rect in the border color, then a thickness-inset one
+// in the background color on top, leaving a thickness-wide rounded ring
+// visible. See docs/DOCS.md ("mods/core/wingman/manager.cpp -- rounded
+// window corners") for why the outermost frame has to use the same radius
+// as the compositor's corner clip, not just look similar. `frames` is
+// always 1 in practice (nested frames aren't exercised anywhere today), so
+// each inner frame's radius just shrinks by its own padding inset, clamped
+// to 0 rather than derived from anything more specific.
 void FileManager::draw_border(void) {
+    constexpr auto borderColor = 0xFFFFFFFF;
     for (int k = 0; k < frames; k++) {
         int x0 = k * padding;
         int y0 = k * padding;
         int w = width - 2 * k * padding;
         int h = height - 2 * k * padding;
-        constexpr auto borderColor = 0xFFFFFFFF;
-        for (int t = 0; t < thickness; t++) {
-            for (int x = 0; x < w; x++) surface_draw_pixel(this->window->surface, x0 + x, y0 + t, borderColor);
-            for (int x = 0; x < w; x++) surface_draw_pixel(this->window->surface, x0 + x, y0 + h - 1 - t, borderColor);
-            for (int y = 0; y < h; y++) surface_draw_pixel(this->window->surface, x0 + t, y0 + y, borderColor);
-            for (int y = 0; y < h; y++) surface_draw_pixel(this->window->surface, x0 + w - 1 - t, y0 + y, borderColor);
-        }
+        int radius = WINGMAN_WINDOW_CORNER_RADIUS - k * padding;
+        if (radius < 0) radius = 0;
+        // k==0 is the first thing drawn onto a fresh Surface, so its own corner
+        // pixels have nothing meaningful to blend against yet (blendAgainstUnder
+        // =false); k>0 frames (unused today) draw on top of k==0's already-opaque
+        // border color, so blending against it is correct there. See docs/DOCS.md
+        // ("mods/core/wingman/headers/shapes.h -- draw_border()'s corner AA
+        // blended against the wrong color").
+        draw_rounded_rect_fill(this->window->surface, x0, y0, w, h, radius, borderColor, k != 0);
     }
 };
 
@@ -162,9 +174,9 @@ void FileManager::draw_background(void) {
     int innerY = (frames - 1) * padding + thickness;
     int innerW = width - 2 * ((frames - 1) * padding) - 2 * thickness;
     int innerH = height - 2 * ((frames - 1) * padding) - 2 * thickness;
-    for (int y = 0; y < innerH; y++) {
-        for (int x = 0; x < innerW; x++) surface_draw_pixel(this->window->surface, innerX + x, innerY + y, 0xFF403a39);
-    }
+    int radius = WINGMAN_WINDOW_CORNER_RADIUS - (frames - 1) * padding - thickness;
+    if (radius < 0) radius = 0;
+    draw_rounded_rect_fill(this->window->surface, innerX, innerY, innerW, innerH, radius, 0xFF403a39);
 };
 
 void FileManager::updateTitle(void) {

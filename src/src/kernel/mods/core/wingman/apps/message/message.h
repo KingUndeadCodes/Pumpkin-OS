@@ -11,6 +11,7 @@
 #include "../../headers/cursor.h"
 #include "../../headers/widgets/button.h"
 #include "../../headers/draw.h"
+#include "../../headers/shapes.h"
 #include "../../headers/app.h"
 #include "../../../../dev/serial/serial.h"
 #include "../../../fontman/fontman.h"

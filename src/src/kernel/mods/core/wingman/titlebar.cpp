@@ -11,9 +11,15 @@
 #define COLOR_DIVIDER          0xFF55504f
 #define COLOR_W                0xFFFFFFFF
 
+// See docs/DOCS.md ("mods/core/wingman/headers/titlebar.h / mods/core/wingman/
+// window.h -- TitleBar owned by Window") for the macOS-comparison rationale.
+// CLOSE_BUTTON_SIZE is still the per-button hit-test slot's pitch (unchanged,
+// so buttonAt()/closeButtonContains() need no changes) -- only the dot itself
+// shrank within that slot, opening up real visual gaps between dots instead
+// of them nearly touching.
 #define CLOSE_BUTTON_SIZE      20
-#define CLOSE_BUTTON_MARGIN    10
-#define CLOSE_BUTTON_RADIUS    7
+#define CLOSE_BUTTON_MARGIN    16
+#define CLOSE_BUTTON_RADIUS    6
 #define CLOSE_BUTTON_FILL      0xFFFF5F57
 #define CLOSE_BUTTON_BORDER    0xFFE0443E
 #define MINIMIZE_BUTTON_FILL   0xFFFFBD2E
@@ -114,11 +120,16 @@ static void draw_titlebar_button_glyph(Surface* surface, int cx, int cy, char ki
 void draw_title_bar(Surface* surface, int windowWidth, const TitleBar& titleBar, const char* title) {
     if (titleBar._height <= 0) return;
     int t = titleBar._thickness;
-    for (int y = t; y < titleBar._height; y++) {
-        for (int x = t; x < windowWidth - t; x++) {
-            surface_draw_pixel(surface, x, y, COLOR_TITLEBAR);
-        }
-    }
+    // This band redraws on every composite pass, on top of whatever the app's
+    // own draw_background() already painted there (see docs/DOCS.md "mods/
+    // core/wingman/manager.cpp -- rounded window corners") -- it needs its
+    // own top-corner rounding, at the same radius, or it repaints a hard
+    // square over the window's own rounded top corners every single frame.
+    // Only the top corners round here; the bottom of the band is an internal
+    // seam against the content area, not the window's true edge.
+    int radius = WINGMAN_WINDOW_CORNER_RADIUS - t;
+    if (radius < 0) radius = 0;
+    draw_rounded_rect_fill_corners(surface, t, t, windowWidth - 2 * t, titleBar._height - t, radius, COLOR_TITLEBAR, true, true, false, false);
     for (int x = t; x < windowWidth - t; x++) surface_draw_pixel(surface, x, titleBar._height, COLOR_DIVIDER);
     int contentX = t + CLOSE_BUTTON_MARGIN;
     if (titleBar._hasCloseButton) {

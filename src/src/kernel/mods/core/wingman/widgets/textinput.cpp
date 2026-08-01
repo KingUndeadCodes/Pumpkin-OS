@@ -10,6 +10,12 @@
 #define TEXTINPUT_COLOR_TEXT        0xFFFFFFFF
 #define TEXTINPUT_COLOR_PLACEHOLDER 0xFF7a7472
 #define TEXTINPUT_COLOR_CARET       0xFFFFFFFF
+// Left/right text inset -- a content-padding concept, deliberately not tied to
+// `thickness` (the border stroke width) even though it used to piggyback on
+// `thickness * 2`. That looked fine at thickness=3 (6px), but collapsed to a
+// cramped 2px once the border was thinned to 1px -- see docs/DOCS.md
+// ("mods/core/wingman/widgets/textinput.cpp" section).
+#define TEXTINPUT_TEXT_PADDING      8
 
 TextInput::TextInput(int maxLength, const char* placeholder) : Widget(WidgetTypeTextInput) {
     this->maxLength = maxLength > 0 ? maxLength : 1;
@@ -65,7 +71,7 @@ void TextInput::draw(Surface* surface, int thickness) const {
     int shownLen = strlen(shown);
     // See docs/DOCS.md ("mods/core/wingman/widgets/textinput.cpp" section)
     // for why this is a trailing window, not the whole buffer.
-    int textAreaWidth = bw - thickness * 4;
+    int textAreaWidth = bw - TEXTINPUT_TEXT_PADDING * 2;
     int maxVisibleChars = textAreaWidth / charWidth;
     if (maxVisibleChars < 1) maxVisibleChars = 1;
     // Typed content scrolls (trailing window, keeps the caret in view);
@@ -79,11 +85,11 @@ void TextInput::draw(Surface* surface, int thickness) const {
         visibleLen = shownLen - startIndex;
     }
     for (int i = 0; i < visibleLen; i++) {
-        surface_draw_char(surface, bx + thickness * 2 + i * charWidth, textY, shown[startIndex + i], textColor, scale);
+        surface_draw_char(surface, bx + TEXTINPUT_TEXT_PADDING + i * charWidth, textY, shown[startIndex + i], textColor, scale);
     }
     // Caret: a thin bar right after the last visible character, only while focused.
     if (this->focused) {
-        int caretX = bx + thickness * 2 + visibleLen * charWidth;
+        int caretX = bx + TEXTINPUT_TEXT_PADDING + visibleLen * charWidth;
         for (int y = thickness * 2; y < bh - thickness * 2; y++) {
             surface->putPixelUnsafe(caretX, by + y, TEXTINPUT_COLOR_CARET);
         }
