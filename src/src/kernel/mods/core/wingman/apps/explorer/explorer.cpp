@@ -141,42 +141,25 @@ void FileManager::redraw(uint8_t description = 0b00111000) {
     if ((description >> 3) & 1) this->draw_options();
 };
 
-// Two-layer border+fill per frame, same pattern Button/Checkbox use: a
-// full-bounds rounded rect in the border color, then a thickness-inset one
-// in the background color on top, leaving a thickness-wide rounded ring
-// visible. See docs/DOCS.md ("mods/core/wingman/manager.cpp -- rounded
-// window corners") for why the outermost frame has to use the same radius
-// as the compositor's corner clip, not just look similar. `frames` is
-// always 1 in practice (nested frames aren't exercised anywhere today), so
-// each inner frame's radius just shrinks by its own padding inset, clamped
-// to 0 rather than derived from anything more specific.
-void FileManager::draw_border(void) {
-    constexpr auto borderColor = 0xFFFFFFFF;
-    for (int k = 0; k < frames; k++) {
-        int x0 = k * padding;
-        int y0 = k * padding;
-        int w = width - 2 * k * padding;
-        int h = height - 2 * k * padding;
-        int radius = WINGMAN_WINDOW_CORNER_RADIUS - k * padding;
-        if (radius < 0) radius = 0;
-        // k==0 is the first thing drawn onto a fresh Surface, so its own corner
-        // pixels have nothing meaningful to blend against yet (blendAgainstUnder
-        // =false); k>0 frames (unused today) draw on top of k==0's already-opaque
-        // border color, so blending against it is correct there. See docs/DOCS.md
-        // ("mods/core/wingman/headers/shapes.h -- draw_border()'s corner AA
-        // blended against the wrong color").
-        draw_rounded_rect_fill(this->window->surface, x0, y0, w, h, radius, borderColor, k != 0);
-    }
-};
+// No visible border stroke anymore -- see docs/DOCS.md ("mods/core/wingman/
+// apps -- window border stroke removed, rounded corners now purely a
+// background fill"). draw_border() stays as a deliberate no-op rather than
+// being removed outright so redraw()'s bitmask callers don't need to change.
+// `frames`/`padding` still drive content layout elsewhere in this file
+// (the file grid, page indicator, etc.) -- untouched, this only removes the
+// border ring those values used to also help draw.
+void FileManager::draw_border(void) {};
 
 void FileManager::draw_background(void) {
-    int innerX = (frames - 1) * padding + thickness;
-    int innerY = (frames - 1) * padding + thickness;
-    int innerW = width - 2 * ((frames - 1) * padding) - 2 * thickness;
-    int innerH = height - 2 * ((frames - 1) * padding) - 2 * thickness;
-    int radius = WINGMAN_WINDOW_CORNER_RADIUS - (frames - 1) * padding - thickness;
-    if (radius < 0) radius = 0;
-    draw_rounded_rect_fill(this->window->surface, innerX, innerY, innerW, innerH, radius, 0xFF403a39);
+    // Dark edge, then real background inset by 1px on top -- see
+    // docs/DOCS.md ("mods/core/wingman/apps -- window chrome redesign") for
+    // why this is two layers, not three. blendAgainstUnder=false on the
+    // edge: it's the first thing drawn onto a fresh Surface, so its own
+    // corner AA has nothing meaningful to blend against yet -- see
+    // docs/DOCS.md ("mods/core/wingman/headers/shapes.h -- draw_border()'s
+    // corner AA blended against the wrong color").
+    draw_rounded_rect_fill(this->window->surface, 0, 0, width, height, WINGMAN_WINDOW_CORNER_RADIUS, WINGMAN_WINDOW_EDGE_COLOR, false);
+    draw_rounded_rect_fill(this->window->surface, 1, 1, width - 2, height - 2, WINGMAN_WINDOW_CORNER_RADIUS - 1, 0xFF403a39);
 };
 
 void FileManager::updateTitle(void) {

@@ -1958,6 +1958,315 @@ window frame all still read as a clean, thin (not the old heavy 3px) line,
 with a visibly crisper, more solid-looking curve at every corner. No
 serial errors.
 
+### Window border stroke removed, rounded corners now purely a background fill — DONE (2026-08-01)
+
+User's explicit choice, after seeing an HTML mockup comparing bordered
+vs. borderless windows and being warned about the real tradeoff: without
+a border stroke, a window's edge is only as visible as its contrast
+against whatever's behind it -- two overlapping windows of similar tone
+(all three apps already share the same `0xFF403a39` content background)
+lose their seam almost entirely. Asked for anyway.
+
+Each app's `draw_border()` is now a deliberate no-op (kept as an empty
+function, not deleted, so `redraw()`'s bitmask callers throughout
+`explorer.cpp`/`message.cpp` don't need to change). `draw_background()`
+takes over the role the border used to hold: it's now the *first* thing
+drawn onto each fresh `Surface`, filling the *entire* window
+(`0, 0, width, height`, not a `thickness`-inset rect) at
+`WINGMAN_WINDOW_CORNER_RADIUS` with `blendAgainstUnder=false` -- the same
+reasoning as the two AA fixes just above, just handed off to a different
+function now that it's the one touching untouched Surface pixels first.
+
+`FileManager`'s `frames`/`padding`-driven nested-frame loop in
+`draw_border()` (always a single iteration in practice) is gone along
+with the border it used to draw, but `frames`/`padding` themselves are
+untouched -- they still drive real content layout elsewhere in
+`explorer.cpp` (the file grid, page indicator, etc.), which is an
+independent concern from whether a border ring gets drawn.
+
+`Button`/`Checkbox`/`TextInput` keep their own borders -- only each
+*window's* outer frame lost its stroke, not the widgets inside it.
+
+Boot-tested: no white ring around any window, corners still cleanly
+rounded (confirmed via zoomed crop -- background meets the desktop teal
+in a smooth curve with no stroke), dragged `WidgetDemo` over `FileManager`
+with no artifacts. The overlap-seam tradeoff from the mockup is visible
+exactly as expected in that drag screenshot -- the two windows' bodies
+are close to indistinguishable where they overlap, since nothing marks
+the edge anymore except the title bars' own contrast. No serial errors.
+
+### Soft drop shadow added -- and a real "opaque overwrite" bug caught before shipping — DONE (2026-08-01)
+
+Direct follow-up to removing the border stroke above: asked to make each
+window "stand out slightly (like macOS does)" instead. Real macOS window
+depth comes from a soft, blurred, downward-weighted drop shadow, not a
+border -- added one in `WindowManager::composite(Rect dirty)`, drawn onto
+`this->screen` for each window *before* that window's own body blit, so
+the body correctly covers the overlapping portion and only the grown
+edges peek out. Grown 2px on the sides, 6px on the bottom (real shadows
+are asymmetric, weighted down), at a low, fixed alpha
+(`WINGMAN_SHADOW_COLOR = rgba(0, 0, 0, 60)`), rounded at the same
+`WINGMAN_WINDOW_CORNER_RADIUS` as the window itself. Bounds are clamped
+against the real screen dimensions before drawing, since the shadow rect
+extends past the window's own (already-valid) bounds and nothing else in
+this codebase bounds-checks a `putPixelUnsafe`-based write.
+
+First implementation just called `draw_rounded_rect_fill()` directly with
+the shadow color/alpha -- looked right in isolation, but a raw pixel dump
+before trusting it (`grep`ping the `.ppm` at the shadow's expected
+location) showed solid `(0, 0, 0)` black, not a translucent blend.
+Root cause: `draw_rounded_rect_fill_corners()`'s "full coverage" branch
+(everywhere except the 1px AA fringe at *its own* corners) is a plain
+`putPixelUnsafe(px, py, color)` -- a straight overwrite, correct for an
+opaque shape with just anti-aliased edges (every other caller in this
+codebase: widgets, the window border that used to exist, the title
+band), but wrong for a shadow, which needs *every* pixel -- interior
+included -- alpha-blended against whatever's really underneath, not
+replaced outright. Since `this->screen`'s alpha channel is never read by
+the actual hardware present path, the raw `rgba(0,0,0,60)` value's alpha
+byte was simply discarded, leaving pure black.
+
+Fixed by not reusing `draw_rounded_rect_fill()` for this at all: a manual
+per-pixel loop over the shadow rect, reusing `window_corner_coverage()`
+(the same per-pixel AA math, just evaluated against the shadow rect's own
+dimensions) to get a 0-255 rounded-corner coverage value, then scaling
+the shadow's own alpha by that coverage (`alpha = coverage * shadowAlpha
+/ 255`) and blending via `ttf_blend_over(dst, shadowColor, alpha)` for
+literally every pixel, not just the corner fringe. Re-verified with the
+same raw-pixel-dump technique: the shadow region now reads as a real
+blend (e.g. background `(64,58,57)` darkening to `(48,44,43)` under a
+`60/255`-alpha black shadow, matching the expected math), not a black
+cutout.
+
+Boot-tested: visible soft darkening along each window's bottom/side edges
+against both the desktop and other windows, no solid-black artifacts.
+Dragged `WidgetDemo` across `MessageBox` -- shadow follows correctly onto
+the window now underneath it, no stale pixels, no serial errors.
+
+### Window drop shadow, focus-only + dirty-rect growth fix — DONE (2026-08-01)
+
+Two follow-ups from the same session, reported together: repeatedly
+clicking a window made *other* windows keep getting darker and darker
+(a real compositor bug), and separately, the shadow "just looks
+terrible" and isn't how macOS actually shows which window is focused.
+Researched the second question directly rather than guessing (web
+search, cross-referenced against known macOS window-chrome behavior):
+macOS's most reliable focus cue is the traffic lights -- colored on the
+active window, uniformly gray on every inactive one -- and the drop
+shadow is present *only* on the active window, not a fainter version on
+every window. The subtle title-bar darkening some sources mention is
+secondary and hard to notice even side-by-side, so it wasn't
+implemented.
+
+**The darkening bug.** Root cause: the shadow (previous section) paints
+`WINGMAN_SHADOW_GROW_SIDE`/`_BOTTOM` pixels *past* the window's own rect,
+but `composite(Rect dirty)` only ever `clearScreen()`s the exact `dirty`
+rect it was given -- which every caller throughout `manager.cpp` computes
+from a window's own bounds, with no knowledge that the shadow extends
+beyond them. So the shadow's overflow strip (onto a neighboring window or
+the desktop) was never reset between composites -- every redraw of the
+window it belongs to (which is very frequent: dragging, clicking, any
+widget interaction that returns `true` from `handleMouse()`) blended the
+shadow again onto whatever the *previous* redraw already left there,
+compounding darker with each pass. Fixed by growing `dirty` by the
+shadow's footprint at the very top of `composite()`, before it's used for
+either `clearScreen()` or the per-window `rect_intersect()` checks -- one
+fix at the source covers every caller, none of which needed to change.
+Verified by dumping raw pixel values at the exact overlap seam between
+two windows after 10 alternating focus-switching clicks between them:
+the blended value stayed at `(48,44,43)` -- the correct single-pass
+blend of `(64,58,57)` at `60/255` alpha -- rather than drifting darker,
+confirming the fix rather than just eyeballing a screenshot.
+
+**Shadow and traffic lights now both driven by focus**, matching the
+research above:
+- The shadow-drawing block in `composite()` is now gated on
+  `window == this->focusedWindow` -- background windows get no shadow
+  at all, not a fainter one.
+- `draw_title_bar()` gained an `isFocused` parameter (its one caller in
+  `composite()` passes `window == this->focusedWindow`). When false, all
+  three traffic-light dots use new `UNFOCUSED_BUTTON_FILL`/`_BORDER`
+  constants (`0xFF6e6862`/`0xFF55504f`, matching this codebase's existing
+  neutral-gray palette -- the same tone as `Slider`'s track and the
+  title band's own divider line) instead of their individual red/yellow/
+  green hues -- one shared gray for all three, no color distinction,
+  same as real macOS.
+
+Boot-tested: the focused window shows colored dots and a shadow, every
+other window shows gray dots and no shadow, confirmed at boot (default
+focus) and after clicking between two overlapping windows repeatedly.
+No serial errors.
+
+### Always-on hairline edge, distinct from focus shadow — DONE (2026-08-01)
+
+Direct follow-up, from a real (non-headless) QEMU screenshot: with the
+shadow now focus-only, two *unfocused* windows sharing the same body
+color (`FileManager` and `WidgetDemo` both use `0xFF403a39`) had
+literally nothing marking the boundary between them where they overlap
+-- no border, no shadow, identical color. The focus-only shadow fixed
+one problem (macOS-accurate focus signaling) but reintroduced the
+original "no border at all" risk for the common case of two background
+windows, which is the majority of the time in practice.
+
+Fixed with a second, independent, always-on visual: every window
+(focused or not) now draws a faint 1px hairline around itself, distinct
+from the focus shadow both in mechanism and in when it applies. New
+`WINGMAN_WINDOW_EDGE_COLOR = rgba(255, 255, 255, 100)` in `shapes.h`.
+Each app's `draw_background()` now does two calls instead of one: the
+hairline color at the *full* window bounds first (`blendAgainstUnder=
+false`, same reasoning as before -- it's the first thing touching a
+fresh `Surface`), then the real opaque background inset by 1px on top,
+leaving just a 1px sliver of the hairline visible as an edge -- same
+two-layer shape as the removed border, just far more subtle (translucent
+white at low alpha vs. the old fully-opaque 2px stroke) and, critically,
+present on *every* window regardless of focus.
+
+This works differently from the shadow fix and needed no equivalent
+per-pixel-blend workaround: the hairline is drawn onto each app's own
+`Surface`, not directly onto the final screen buffer, so its stored
+alpha survives to be correctly blended by `WindowManager::composite()`'s
+existing per-pixel `blend()` call when that `Surface` gets composited --
+unlike the shadow, which paints straight onto the already-final
+`this->screen` buffer whose alpha is never read again afterward.
+
+Verified by dumping raw pixel values along the `FileManager`/`WidgetDemo`
+seam (after first ruling out a false alarm -- an earlier test column
+happened to sample inside `MessageBox`'s own body, which was topmost and
+covering that spot): rows clear of any other window show real
+intermediate blend values (`(105,103,102)`, `(129,126,126)`) against the
+`(64,58,57)` body color, not a flat, undifferentiated color. A zoomed
+screenshot crop confirms a visible curved hairline tracing `WidgetDemo`'s
+corner against `FileManager` behind it, both unfocused. No serial errors.
+
+### Window chrome redesign: stronger edge, deeper title contrast, stronger focus shadow — DONE (2026-08-01)
+
+User's verdict on the hairline-edge state above: "that just looks
+terrible," with full creative latitude to redo it as long as it kept to
+the established style (dark pixel-art desktop, macOS-inspired chrome).
+Rather than another single-variable tweak, stepped back and addressed it
+as one cohesive pass across three things at once:
+
+1. **Edge color/strength.** The previous `WINGMAN_WINDOW_EDGE_COLOR`
+   (translucent white, alpha 100) was barely visible and read as washed-
+   out rather than deliberate. First attempt at a fix reached for a
+   two-tone bezel (dark 1px outer line + light 1px inner line + real
+   background, radii 10/9/8) for a more "real UI chrome" feel -- caught a
+   genuine bug before shipping it via a raw pixel dump at the corner: a
+   spike to `(251,251,251)` then an abrupt drop, not a smooth gradient.
+   Root cause is the exact same class of bug as the earlier 1px-border-
+   thickness issue (`docs/DOCS.md`, "`thickness` bumped 1px -> 2px") --
+   three independently-anti-aliased nested rounded rects only 1px apart
+   in radius don't have room for each shape's own ~1px AA band to resolve
+   before the next shape's AA band starts, so they compound into a bright
+   artifact at the curve instead of a clean edge. Simplified back down to
+   two layers (one dark edge color, then the real background inset by
+   1px) -- the same proven-clean shape as the earlier hairline attempt --
+   but with a much stronger, more deliberate color:
+   `WINGMAN_WINDOW_EDGE_COLOR = rgba(0, 0, 0, 150)` (dark, not light --
+   reads clearly against both the teal desktop and another window's body,
+   where the previous light hairline was easy to miss). Re-verified with
+   the same raw-pixel-dump technique: a clean monotonic gradient at the
+   corner (`(11,26,28)` desktop through `(2,5,6)`, `(19,17,17)`,
+   `(40,37,36)` up to the `(64,58,57)` body color), no spike.
+2. **Title bar contrast.** `COLOR_TITLEBAR` deepened from `0x2d2928` to
+   `0x211d1c` -- the old value sat only ~19 in value away from the body
+   color (`0x403a39`), reading as one flat, muddy surface rather than two
+   visually distinct regions of the same window.
+3. **Shadow strength.** `WINGMAN_SHADOW_COLOR`'s alpha raised from `60`
+   to `95`, and its grow margins widened (`WINGMAN_SHADOW_GROW_SIDE` 2->3,
+   `_BOTTOM` 6->8) -- the focused window should visibly lift off the
+   desktop, not just tint it slightly.
+
+Boot-tested end to end: title bars now read clearly distinct from window
+bodies, the focused window's shadow is clearly visible, and the dark edge
+gives real definition both against the desktop and between two unfocused
+overlapping windows (re-confirmed with the same `FileManager`/`WidgetDemo`
+overlap scenario the previous section's fix targeted -- the seam is
+noticeably more legible now than the earlier light hairline). No serial
+errors.
+
+### Window chrome redesign, take two: gradient highlight and a softer two-layer shadow — DONE (2026-08-01)
+
+User's verdict on the take-one redesign above: correct in principle but
+still "plain" -- everything was still a flat, solid fill with no sense of
+light or depth beyond a single hard edge. Addressed that directly rather
+than tweaking colors again:
+
+1. **Title band gradient highlight.** `draw_title_bar()` now draws 3 flat
+   rows of progressively lighter color
+   (`COLOR_TITLEBAR_HIGHLIGHT_0/1/2`, +24/+14/+6 over the base
+   `COLOR_TITLEBAR`) immediately below the existing rounded-corner fill,
+   giving the band a hint of a light source instead of one uniform color.
+   Confined to the x-range *outside* the rounded corners
+   (`t + radius` to `windowWidth - t - radius`) specifically so it never
+   touches the already-correctly-anti-aliased corner pixels -- these are
+   plain flat `surface_draw_pixel()` rows, not another rounded shape, so
+   there's no risk of repeating the AA-collision bug from the take-one
+   attempt above.
+2. **Two-layer shadow instead of one flat rectangle.** Extracted the
+   shadow-drawing code (previously inline in `composite()`) into a
+   reusable `draw_window_shadow_layer()`, then call it twice per focused
+   window: a wide, faint outer pass (`WINGMAN_SHADOW_OUTER_*`: grown 6px
+   sides / 14px bottom, alpha 45) and a tight, strong inner pass
+   (`WINGMAN_SHADOW_INNER_*`: grown 2px / 6px, alpha 90). With no real
+   blur primitive available, two overlapping flat-alpha layers at
+   different sizes fakes a soft gaussian falloff instead of one hard-
+   edged tinted rectangle. The dirty-rect growth fix (`docs/DOCS.md`,
+   "window drop shadow, focus-only + dirty-rect growth fix") now grows by
+   the *outer* layer's (larger) footprint, since that's the true maximum
+   extent either layer can now paint past a window's own rect.
+
+Needed one build fix along the way: the extracted shadow-layer function
+is a plain free function, not a `WindowManager` method, so it lost the
+friend-class access `composite()` has to `Surface::pixels` directly --
+fixed by reading through the existing public `Surface::getBuffer()`
+accessor instead.
+
+Verified with the same raw-pixel-dump discipline as every other step in
+this chrome work, not just a screenshot glance: sampled a vertical strip
+through the shadow below a focused window and confirmed a genuine
+two-step falloff (background `(64,58,57)` -> inner layer `(33,30,29)` ->
+outer layer `(52,47,46)` -> background again), not a single flat band.
+Re-ran the 10-alternating-focus-click stress test from the compounding-
+darkness fix section against this new two-layer version specifically,
+since that fix's dirty-rect math changed here too -- the sampled values
+were bit-for-bit identical before and after, confirming the fix still
+holds with two shadow layers instead of one. No serial errors.
+
+### Drop shadow erased by a dragged window, disabled pending a real fix — DONE (2026-08-01)
+
+User-reported, real bug: drag an unfocused window across the area where
+the focused window's shadow falls, and the part of the shadow it passed
+over stays erased permanently, even after the dragged window moves away.
+
+Root cause: the shadow is only (re)painted from inside the *focused*
+window's own loop iteration in `composite()`, gated on
+`rect_intersect(windowRect, dirty)` being non-empty for that same
+window -- but the shadow's grow margin (`WINGMAN_SHADOW_OUTER_GROW_*`)
+extends past `windowRect`. Dragging a *different* window produces a dirty
+rect covering only the dragged window's own path; `clearScreen(dirty)`
+resets that strip (including any shadow pixels sitting in it), but
+nothing re-enters the focused window's branch to repaint the shadow there,
+since the focused window's own `windowRect` never moved and may not even
+intersect that dirty rect. The shadow only ever gets asked to redraw
+itself in response to the window it belongs to changing, not in response
+to anything happening in its own (wider) footprint.
+
+A real fix needs the dirty-rect logic to also account for *any* window's
+movement/redraw that overlaps the focused window's shadow footprint, not
+just the focused window's own rect -- not attempted here; asked to just
+disable the shadow for now rather than iterate further on it live.
+
+Disabled via a single `WINGMAN_SHADOW_ENABLED` compile-time flag (`0`)
+guarding both the dirty-rect growth in `composite()` and the two
+`draw_window_shadow_layer()` calls, rather than deleting the code --
+straightforward to flip back on once the underlying dirty-rect gap above
+is actually fixed. `docs/TODO.md` carries the follow-up. Boot-tested: no
+shadow renders anywhere, the gradient title-bar highlight and dark window
+edge from the redesign above are unaffected, dragging a window across
+where a shadow used to fall leaves no artifacts (nothing to erase
+anymore), no serial errors.
+
 ---
 
 ## `mods/core/wingman/apps/message/message.h` / `mods/core/wingman/apps/message/message.cpp` — `MessageBox` close button and title

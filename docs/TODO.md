@@ -322,6 +322,24 @@ All Phase 0 hardening items below are done.
 
 ## Miscellaneous — parked, revisit later
 
+### Window drop shadow disabled -- dirty-rect logic doesn't track its footprint
+
+Reported 2026-08-01 (user): dragging one window across the area where the
+focused window's shadow falls permanently erases the part it passed over.
+Root cause understood (`docs/DOCS.md`, "mods/core/wingman/manager.cpp --
+drop shadow erased by a dragged window, disabled pending a real fix"): the
+shadow only gets repainted from inside the *focused* window's own
+`composite()` loop iteration, gated on that window's own rect intersecting
+the dirty rect -- but the shadow's grow margin extends past that rect, so
+any *other* window's drag/redraw touching the shadow's footprint clears it
+without anything triggering a repaint.
+
+Disabled via `WINGMAN_SHADOW_ENABLED 0` in `manager.cpp` (not deleted --
+straightforward to re-enable). A real fix needs the dirty-rect/redraw
+logic to also account for the focused window's shadow footprint whenever
+*any* window's rect overlaps it, not just when the focused window's own
+rect does. Not attempted yet.
+
 ### `README.md` still says "Everything runs in ring 0"
 
 Flagged 2026-07-21 (user). `README.md:3` — "no ring 3. Everything runs in

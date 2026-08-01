@@ -46,7 +46,7 @@ class TitleBar {
         /// @return The slot currently hovered per the last setHoveredButton() call, or -1.
         int hoveredButton() const;
     private:
-        friend void draw_title_bar(Surface* surface, int windowWidth, const TitleBar& titleBar, const char* title);
+        friend void draw_title_bar(Surface* surface, int windowWidth, const TitleBar& titleBar, const char* title, bool isFocused);
     private:
         int _height = 0;
         int _thickness = 0;
@@ -59,5 +59,9 @@ class TitleBar {
         int _hoveredButton = -1;
 };
 
-// Renders the band, buttons, icon, and title text; a friend of TitleBar so it can read the private fields configure() set.
-void draw_title_bar(Surface* surface, int windowWidth, const TitleBar& titleBar, const char* title);
+// Renders the band, buttons, icon, and title text; a friend of TitleBar so it
+// can read the private fields configure() set. `isFocused` desaturates the
+// traffic lights to gray when false, matching real macOS -- see docs/DOCS.md
+// ("mods/core/wingman/manager.cpp -- window drop shadow, focus-only +
+// dirty-rect growth fix").
+void draw_title_bar(Surface* surface, int windowWidth, const TitleBar& titleBar, const char* title, bool isFocused);

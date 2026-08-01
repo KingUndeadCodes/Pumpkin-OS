@@ -12,6 +12,35 @@
 // app's draw_border()/draw_background() -- see docs/DOCS.md ("mods/core/
 // wingman/manager.cpp -- rounded window corners").
 
+// Soft macOS-style drop shadow -- see docs/DOCS.md ("mods/core/wingman/
+// manager.cpp -- window drop shadow"). Two layers, not one flat-alpha
+// rectangle -- a wider/fainter outer pass plus a tighter/stronger inner
+// pass fakes a soft gaussian falloff with no real blur primitive available
+// (see docs/DOCS.md "mods/core/wingman/apps -- window chrome redesign,
+// take two"). Both grown more on the bottom than the sides -- real drop
+// shadows are asymmetric, weighted downward. The wider layer's grow also
+// sets how far composite() has to widen its dirty rect (see below) to
+// avoid the compounding-darkness bug documented earlier.
+//
+// Temporarily disabled (2026-08-01): dragging an unfocused window across
+// the focused window's shadow permanently erases the part of the shadow it
+// passed over. Root cause: the shadow only gets (re)painted from inside
+// the focused window's own loop iteration in composite(), gated on that
+// window's *own* rect intersecting the dirty rect -- but the shadow's grow
+// margin extends past that rect. Dragging a *different* window paints a
+// dirty rect covering only the dragged window's own path, which clears and
+// redraws that strip without ever re-entering the focused window's branch,
+// so the shadow is never repainted there. See docs/DOCS.md ("mods/core/
+// wingman/manager.cpp -- drop shadow erased by a dragged window, disabled
+// pending a real fix") and docs/TODO.md for the follow-up.
+#define WINGMAN_SHADOW_ENABLED 0
+#define WINGMAN_SHADOW_OUTER_GROW_SIDE 6
+#define WINGMAN_SHADOW_OUTER_GROW_BOTTOM 14
+#define WINGMAN_SHADOW_OUTER_COLOR rgba(0, 0, 0, 45)
+#define WINGMAN_SHADOW_INNER_GROW_SIDE 2
+#define WINGMAN_SHADOW_INNER_GROW_BOTTOM 6
+#define WINGMAN_SHADOW_INNER_COLOR rgba(0, 0, 0, 90)
+
 // Coverage (0-255) for compositing a window pixel at local (x, y) within a
 // width x height window, rounding all four corners by radius -- same AA math
 // as shapes.h's rounded_corner_coverage(), just against the *whole window's*
@@ -28,6 +57,40 @@ static inline uint8_t window_corner_coverage(int localX, int localY, int width, 
     double cx = nearLeft ? (double)radius : (double)(width - radius);
     double cy = nearTop ? (double)radius : (double)(height - radius);
     return rounded_corner_coverage((localX + 0.5) - cx, (localY + 0.5) - cy, radius);
+}
+
+// One shadow layer: `windowRect` grown by growSide/growBottom (clamped to
+// the real screen -- see docs/DOCS.md "mods/core/wingman/manager.cpp --
+// window drop shadow" for why this can't be draw_rounded_rect_fill()),
+// blended onto `screen` at `color`'s alpha, scaled per-pixel by the
+// rounded-corner coverage at this layer's own grown size. Called twice per
+// focused window (see docs/DOCS.md "window chrome redesign, take two") to
+// fake a soft falloff: a wider/fainter pass, then a tighter/stronger one.
+static void draw_window_shadow_layer(Surface* screen, int screenWidth, int screenHeight, Rect windowRect, int growSide, int growBottom, color_t color) {
+    int shadowX = windowRect.x - growSide;
+    int shadowY = windowRect.y;
+    int shadowW = windowRect.w + 2 * growSide;
+    int shadowH = windowRect.h + growBottom;
+    if (shadowX < 0) { shadowW += shadowX; shadowX = 0; }
+    if (shadowY < 0) { shadowH += shadowY; shadowY = 0; }
+    if (shadowX + shadowW > screenWidth) shadowW = screenWidth - shadowX;
+    if (shadowY + shadowH > screenHeight) shadowH = screenHeight - shadowY;
+    if (shadowW <= 0 || shadowH <= 0) return;
+    uint8_t shadowAlpha = COLOR_A(color);
+    color_t* pixels = screen->getBuffer();
+    for (int sy = 0; sy < shadowH; sy++) {
+        int screenY = shadowY + sy;
+        int rowBase = screenY * screenWidth;
+        for (int sx = 0; sx < shadowW; sx++) {
+            uint8_t cov = window_corner_coverage(sx, sy, shadowW, shadowH, WINGMAN_WINDOW_CORNER_RADIUS);
+            if (cov == 0) continue;
+            uint8_t alpha = (uint8_t)(((uint32_t)cov * shadowAlpha) / 255);
+            if (alpha == 0) continue;
+            int screenX = shadowX + sx;
+            color_t dst = pixels[rowBase + screenX];
+            pixels[rowBase + screenX] = ttf_blend_over(dst, color, alpha);
+        }
+    }
 }
 
 color_t blend(color_t src, color_t dst) {
@@ -199,7 +262,20 @@ void WindowManager::clearScreen(Rect dirty) {
 void WindowManager::composite(Rect dirty) {
     if (this->screen == NULL) return;
     Rect screenRect = { 0, 0, (int)this->constraints.screenXSizePx, (int)this->constraints.screenYSizePx };
+    // Grown by the shadow's own footprint before anything else touches `dirty`.
+    // The shadow (below) can paint past the focused window's own rect onto a
+    // neighbor or the desktop; without this, clearScreen() below never resets
+    // that overflow strip, so every redraw blends the shadow onto whatever
+    // the *previous* redraw already left there -- repeated clicks/interactions
+    // compounding it darker and darker each time. See docs/DOCS.md ("mods/
+    // core/wingman/manager.cpp -- window drop shadow, focus-only + dirty-rect
+    // growth fix").
+#if WINGMAN_SHADOW_ENABLED
+    Rect shadowGrownDirty = { dirty.x - WINGMAN_SHADOW_OUTER_GROW_SIDE, dirty.y, dirty.w + 2 * WINGMAN_SHADOW_OUTER_GROW_SIDE, dirty.h + WINGMAN_SHADOW_OUTER_GROW_BOTTOM };
+    dirty = rect_intersect(shadowGrownDirty, screenRect);
+#else
     dirty = rect_intersect(dirty, screenRect);
+#endif
     if (rect_empty(dirty)) return;
     clearScreen(dirty);
     if (this->zOrder == NULL) return;
@@ -214,8 +290,24 @@ void WindowManager::composite(Rect dirty) {
         Rect windowRect = { window->offsetX, window->offsetY, surface->getWidth(), surface->getHeight() };
         Rect region = rect_intersect(windowRect, dirty);
         if (rect_empty(region)) continue;
+#if WINGMAN_SHADOW_ENABLED
+        // Drop shadow, drawn onto the *desktop* (this->screen) before this
+        // window's own body so the body's later blit correctly covers the
+        // overlapping portion, leaving only the grown edges peeking out.
+        // Focused-window-only, matching real macOS: background windows get
+        // no shadow at all, not just a fainter one -- see docs/DOCS.md
+        // ("mods/core/wingman/manager.cpp -- window drop shadow, focus-only
+        // + dirty-rect growth fix"). Two layers (wide+faint, then
+        // tight+strong) fake a soft falloff -- see docs/DOCS.md ("window
+        // chrome redesign, take two"). Disabled -- see the
+        // WINGMAN_SHADOW_ENABLED comment above.
+        if (window == this->focusedWindow) {
+            draw_window_shadow_layer(this->screen, screenWidth, (int)this->constraints.screenYSizePx, windowRect, WINGMAN_SHADOW_OUTER_GROW_SIDE, WINGMAN_SHADOW_OUTER_GROW_BOTTOM, WINGMAN_SHADOW_OUTER_COLOR);
+            draw_window_shadow_layer(this->screen, screenWidth, (int)this->constraints.screenYSizePx, windowRect, WINGMAN_SHADOW_INNER_GROW_SIDE, WINGMAN_SHADOW_INNER_GROW_BOTTOM, WINGMAN_SHADOW_INNER_COLOR);
+        }
+#endif
         // Must run after the dirty-rect check above, or every pass redraws every window's title band.
-        draw_title_bar(surface, window->width, window->titleBar, window->title);
+        draw_title_bar(surface, window->width, window->titleBar, window->title, window == this->focusedWindow);
         const int windowWidth = surface->getWidth();
         const int windowHeight = surface->getHeight();
         for (int screenY = region.y; screenY < region.y + region.h; screenY++) {

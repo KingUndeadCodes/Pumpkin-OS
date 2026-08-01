@@ -16,6 +16,25 @@
 // the real desktop background show through the four true corner pixels.
 #define WINGMAN_WINDOW_CORNER_RADIUS 10
 
+// Always-on 1px edge every window draws around itself, focused or not --
+// distinct from the focus-only drop shadow, which signals which window is
+// *active*; this just marks where any window's edge actually sits, which
+// matters even between two unfocused windows sharing the same body color.
+// Deliberately just ONE layer plus the background, not a two-tone bezel --
+// a three-layer nested-rounded-rect version (dark outer + light inner +
+// background, radius 10/9/8) was tried first and produced a genuine bright-
+// pixel artifact at the curve (confirmed via raw pixel dump: a spike to
+// (251,251,251) then an abrupt drop, not a gradient) -- the same "AA rings
+// with no room to breathe" bug as the 1px border-thickness issue fixed
+// earlier, just worse with three 1px-apart layers instead of two. See
+// docs/DOCS.md ("mods/core/wingman/apps -- window chrome redesign").
+// Drawn straight onto each app's own Surface (not the final screen), so the
+// stored alpha survives to be blended properly by WindowManager::composite()'s
+// existing per-pixel blend() when this window gets composited -- unlike the
+// shadow, which paints directly onto the already-final screen buffer and
+// needed a manual per-pixel blend workaround instead (see manager.cpp).
+#define WINGMAN_WINDOW_EDGE_COLOR rgba(0, 0, 0, 150)
+
 static inline uint8_t rounded_corner_coverage(double dx, double dy, int radius) {
     double distance = sqrt(dx * dx + dy * dy);
     double edge = (double)radius - distance + 0.5; // 1px-wide AA band at the arc boundary

@@ -99,24 +99,22 @@ void MessageBox::redraw(uint8_t description = 0b00111000) {
     if ((description >> 2) & 1) this->draw_buttons();
 };
 
-// Two-layer border+fill, same pattern Button/Checkbox use: a full-bounds
-// rounded rect in the border color, then a thickness-inset one in the
-// background color on top, leaving a thickness-wide rounded ring visible.
-// See docs/DOCS.md ("mods/core/wingman/manager.cpp -- rounded window
-// corners") for why this has to use the same radius as the compositor's
-// corner clip, not just look similar.
-void MessageBox::draw_border(void) {
-    // blendAgainstUnder=false: this is the first thing drawn onto a fresh
-    // Surface, so its own corner pixels have nothing meaningful to blend
-    // against yet -- see docs/DOCS.md ("mods/core/wingman/headers/shapes.h
-    // -- draw_border()'s corner AA blended against the wrong color").
-    draw_rounded_rect_fill(this->window->surface, 0, 0, width, height, WINGMAN_WINDOW_CORNER_RADIUS, COLOR_W, false);
-};
+// No visible border stroke anymore -- see docs/DOCS.md ("mods/core/wingman/
+// apps -- window border stroke removed, rounded corners now purely a
+// background fill"). draw_border() stays as a deliberate no-op rather than
+// being removed outright so redraw()'s bitmask callers don't need to change.
+void MessageBox::draw_border(void) {};
 
 void MessageBox::draw_background(void) {
-    int radius = WINGMAN_WINDOW_CORNER_RADIUS - thickness;
-    if (radius < 0) radius = 0;
-    draw_rounded_rect_fill(this->window->surface, thickness, thickness, width - 2 * thickness, height - 2 * thickness, radius, COLOR_BG);
+    // Dark edge, then real background inset by 1px on top -- see
+    // docs/DOCS.md ("mods/core/wingman/apps -- window chrome redesign") for
+    // why this is two layers, not three. blendAgainstUnder=false on the
+    // edge: it's the first thing drawn onto a fresh Surface, so its own
+    // corner AA has nothing meaningful to blend against yet -- see
+    // docs/DOCS.md ("mods/core/wingman/headers/shapes.h -- draw_border()'s
+    // corner AA blended against the wrong color").
+    draw_rounded_rect_fill(this->window->surface, 0, 0, width, height, WINGMAN_WINDOW_CORNER_RADIUS, WINGMAN_WINDOW_EDGE_COLOR, false);
+    draw_rounded_rect_fill(this->window->surface, 1, 1, width - 2, height - 2, WINGMAN_WINDOW_CORNER_RADIUS - 1, COLOR_BG);
 };
 
 // charsPerLine is derived from the box's real text-area width and the font's real advance,
