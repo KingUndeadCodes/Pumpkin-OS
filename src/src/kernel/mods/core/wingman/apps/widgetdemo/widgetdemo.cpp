@@ -5,6 +5,18 @@
 
 #define WIDGETDEMO_TITLEBAR_HEIGHT 40
 
+// Ring-1-safe replacement for serial_write_string() -- see docs/DOCS.md
+// ("mods/dev/syscall/syscall.cpp -- fire-and-forget audio syscalls",
+// ring-1 logging note). serial_write_string() does raw port I/O (outb),
+// which ring 1's IOPL=0 blocks -- these widget callbacks run on the
+// input-worker task, which is ring 1. Routes through the existing
+// sys_write syscall (fd=2/serial) instead; loses the timestamp/color-coded
+// Type prefix serial_write_string() normally adds, acceptable for this
+// debug-only logging.
+static inline void wm_log(const char* msg) {
+    syscall(2 /* sys_write */, 2 /* fd: serial */, (uint32_t)msg, strlen(msg), 0, 0);
+}
+
 WidgetDemo::WidgetDemo(WindowManager* wm) : WingmanApp(wm) {
     this->width = 380;
     this->height = 290;
@@ -14,22 +26,22 @@ WidgetDemo::WidgetDemo(WindowManager* wm) : WingmanApp(wm) {
     this->thickness = 2;
     this->button = new Button("Click Me", 0xFF605a59, [](void* userdata) {
         (void)userdata;
-        serial_write_string("[WidgetDemo] Button clicked\n");
+        wm_log("[WidgetDemo] Button clicked\n");
     }, nullptr, 170, 55);
     this->textInput = new TextInput(64, "Type here...", 170, 105, 190, 32);
     this->checkbox = new Checkbox(CheckboxStyleBox, false, [](bool checked, void* userdata) {
         (void)userdata;
-        serial_write_string(checked ? "[WidgetDemo] Checkbox checked\n" : "[WidgetDemo] Checkbox unchecked\n");
+        wm_log(checked ? "[WidgetDemo] Checkbox checked\n" : "[WidgetDemo] Checkbox unchecked\n");
     }, nullptr, 170, 153);
     this->toggle = new Checkbox(CheckboxStyleToggle, false, [](bool checked, void* userdata) {
         (void)userdata;
-        serial_write_string(checked ? "[WidgetDemo] Toggle on\n" : "[WidgetDemo] Toggle off\n");
+        wm_log(checked ? "[WidgetDemo] Toggle on\n" : "[WidgetDemo] Toggle off\n");
     }, nullptr, 170, 193);
     this->slider = new Slider(0.0f, 100.0f, 50.0f, [](float value, void* userdata) {
         (void)userdata;
         char msg[48];
         sprintf(msg, "[WidgetDemo] Slider value: %d\n", (int)value);
-        serial_write_string(msg);
+        wm_log(msg);
     }, nullptr, 170, 233);
     this->window = new Window(width, height, offsetX, offsetY, "Widget Demo");
     this->window->titleBar.configure(WIDGETDEMO_TITLEBAR_HEIGHT, this->thickness, /*hasCloseButton=*/true, /*contentY=*/12);

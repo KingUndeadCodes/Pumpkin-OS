@@ -8,6 +8,18 @@
 
 #define EXPLORER_TITLEBAR_HEIGHT 64
 
+// Ring-1-safe replacement for serial_write_string() -- see docs/DOCS.md
+// ("mods/dev/syscall/syscall.cpp -- fire-and-forget audio syscalls",
+// ring-1 logging note). serial_write_string() does raw port I/O (outb),
+// which ring 1's IOPL=0 blocks -- every one of these call sites runs on the
+// input-worker task, which is ring 1. Routes through the existing
+// sys_write syscall (fd=2/serial) instead; loses the timestamp/color-coded
+// Type prefix serial_write_string() normally adds, acceptable for these
+// failure-path diagnostic logs.
+static inline void wm_log(const char* msg) {
+    syscall(2 /* sys_write */, 2 /* fd: serial */, (uint32_t)msg, strlen(msg), 0, 0);
+}
+
 /*
 inline color_t rgb24_to_argb32(uint32_t color24) {
     return 0xFF000000 | (color24 & 0x00FFFFFF);
@@ -22,27 +34,26 @@ int FileManager::EndsWith(const char *str, const char *suffix) {
     return strncmp(str + lenstr - lensuffix, suffix, lensuffix) == 0;
 };
 
+// Single pass over the directory's real contents, growing the array as
+// entries come in, instead of the old count-then-fill double pass (which
+// also made every entry visible to ramfs_readdir() twice). See docs/DOCS.md
+// ("mods/core/wingman/apps/explorer/explorer.cpp -- readDirectory() single
+// pass") and ("mods/dev/ramfs/ramfs.cpp -- readdir sequential-access cache").
 FileEntity* FileManager::readDirectory(const char* _path) {
     vfs_node_t* dir = vfs_find(_path);
     if (!dir) {
-        serial_write_string("Failed to find directory\n", FAIL);
+        wm_log("Failed to find directory\n");
         return nullptr;
     }
     if (!dir->readdir) {
-        serial_write_string("Directory has no readdir\n", FAIL);
+        wm_log("Directory has no readdir\n");
         return nullptr;
     }
-    dirent entry;
-    int realCount = 0;
-    while (dir->readdir(dir, realCount, &entry) == 0) {
-        realCount++;
-    }
     bool isRoot = (strcmp(_path, "/") == 0);
-    int extra = isRoot ? 0 : 1;
-    int total = realCount + extra;
-    FileEntity* list = (FileEntity*)malloc((total + 1) * sizeof(FileEntity)); // +1 sentinel
+    int capacity = 16;
+    FileEntity* list = (FileEntity*)malloc((capacity + 1) * sizeof(FileEntity)); // +1 sentinel
     if (!list) {
-        serial_write_string("Failed to allocate file list\n", FAIL);
+        wm_log("Failed to allocate file list\n");
         return nullptr;
     }
     int outIndex = 0;
@@ -53,8 +64,14 @@ FileEntity* FileManager::readDirectory(const char* _path) {
         list[outIndex].type = VFS_NODE_DIR;
         outIndex++;
     }
-    for (int dirIndex = 0; dirIndex < realCount; dirIndex++) {
-        if (dir->readdir(dir, dirIndex, &entry) != 0) break;
+    dirent entry;
+    for (int dirIndex = 0; dir->readdir(dir, dirIndex, &entry) == 0; dirIndex++) {
+        if (outIndex >= capacity) {
+            capacity *= 2;
+            FileEntity* grown = (FileEntity*)realloc(list, (capacity + 1) * sizeof(FileEntity));
+            if (!grown) break;
+            list = grown;
+        }
         size_t len = strlen(entry.d_name);
         char* nameCopy = (char*)malloc(len + 1);
         if (!nameCopy) break;
@@ -253,6 +270,56 @@ void FileManager::draw_options(void) {
     for (int k = 0; k < pbLen; k++) surface_draw_char(this->window->surface, pbX + (charAdvance * k), pbY, pageBuf[k], COLOR_W, 2);
 };
 
+// Draws exactly one grid cell (icon + filename, highlighted if it's the
+// current selection) -- the per-cell body of draw_options()'s loop, factored
+// out so a plain selection change can repaint just the old and new
+// selected cells instead of the whole page. `index` must be on the page
+// currently on screen (same page as this->currentSelection) -- callers are
+// responsible for falling back to a full draw_options() when a page
+// boundary was crossed.
+void FileManager::draw_option_cell(int index) {
+    if (!files) return;
+    if (index < 0 || index >= this->fileCount) return;
+    FileGridLayout g = computeGridLayout();
+    int charAdvance = ttf_font_char_advance(2);
+    int page = index / g.capacityPerPage;
+    int pageStart = page * g.capacityPerPage;
+    int localIndex = index - pageStart;
+    int column = localIndex / g.rowsPerColumn;
+    int row = localIndex % g.rowsPerColumn;
+    int x = g.listStartX + column * (g.columnWidth + g.columnGutter);
+    int y = g.listStartY + row * g.rowHeight;
+    // Clear this cell's own footprint first -- glyphs are alpha-blended, so
+    // redrawing text without clearing first leaves ghosted edges from the
+    // old glyph.
+    this->window->surface->clear(x, y, g.columnWidth, g.rowHeight, 0xFF403a39);
+    const char* optionString = files[index].filename;
+    size_t len = strlen(optionString);
+    if (files[index].type == VFS_NODE_FILE) {
+        int iconSelection = 0;
+        if (EndsWith(optionString, ".wav") == 1) {
+            iconSelection = 5;
+        } else if (EndsWith(optionString, ".mp3") == 1) {
+            iconSelection = 5;
+        } else if (EndsWith(optionString, ".elf") == 1) {
+            iconSelection = 9;
+        } else if (EndsWith(optionString, ".lua")) {
+            iconSelection = 10;
+        } else {
+            iconSelection = 6;
+        }
+        surface_draw_icon(this->window->surface, x, y, iconSelection, 1);
+    } else {
+        surface_draw_icon(this->window->surface, x, y, 7, 1);
+    }
+    int textOffset = 53;
+    size_t maxChars = (charAdvance > 0) ? (size_t)((g.columnWidth - textOffset) / charAdvance) : 0;
+    size_t drawLen = len < maxChars ? len : maxChars;
+    for (size_t j = 0; j < drawLen; j++) {
+        surface_draw_char(this->window->surface, x + textOffset + (charAdvance * j), y + 8, optionString[j], (index == currentSelection ? COLOR_B : COLOR_W), 2);
+    }
+}
+
 int FileManager::fileIndexAt(int x, int y) {
     FileGridLayout g = computeGridLayout();
     int rectHeight = 32;
@@ -283,23 +350,25 @@ bool FileManager::onMouseEvent(int x, int y, int dx, int dy, unsigned char butto
     set_cursor_id(fileIndexAt(x, y) != -1 ? 2 : 0);
 
     if (pressedEdge & 1) {
-        // Must include the background bit: TTF glyphs are alpha-blended now, so redrawing
-        // just the text over the old glyph without clearing first leaves ghosted edges.
-        uint8_t redraw_description = 0b00111000;
         int clicked = fileIndexAt(x, y);
         if (clicked == -1) return false;
         if (this->currentSelection == clicked) {
             bool redraw_needed = false;
-            redraw_description = 0;
+            uint8_t redraw_description = 0;
             if (fileClick(&redraw_needed, &redraw_description) == false) return false;
             if (redraw_needed == false) return false;
+            // printf_serial(false, NONE, "Clicked: %s\n", files[this->currentSelection].filename);
+            // Trigger the same logic as pressing Enter
+            this->redraw(redraw_description);
         } else {
+            // A click can only land on a cell that's already on screen, so the
+            // page never changes here -- just repaint the old and new selected
+            // cells instead of the whole page (see draw_option_cell()).
+            int old = this->currentSelection;
             this->currentSelection = clicked;
+            draw_option_cell(old);
+            draw_option_cell(clicked);
         }
-        // printf_serial(false, NONE, "Clicked: %s\n", files[this->currentSelection].filename);
-        // Trigger the same logic as pressing Enter
-        // (or just redraw the selection highlight for now)
-        this->redraw(redraw_description);
         return true;
     };
     return false;
@@ -351,12 +420,12 @@ bool FileManager::fileClick(bool* redrawNeeded, uint8_t* redraw_description) {
         if (strcmp(selection, "..") == 0) {
             if (this->path == nullptr) {
                 // this code should never execute assuming readDirectory works correctly.
-                serial_write_string("Illegal Directory Change\n", true, FAIL);
+                wm_log("Illegal Directory Change\n");
                 return false;
             } else {
                 char* _path = parent_path(this->path);
                 if (!_path) {
-                    serial_write_string("Failed to get the parent directory.\n", true, FAIL);
+                    wm_log("Failed to get the parent directory.\n");
                     return false;
                 } else {
                     free(this->path);
@@ -373,7 +442,7 @@ bool FileManager::fileClick(bool* redrawNeeded, uint8_t* redraw_description) {
                 size_t length = strlen(selection) + 2; // "/" + name + '\0'
                 char* newPath = (char*)malloc(length);
                 if (!newPath) {
-                    serial_write_string("Failed to allocate path.\n", true, FAIL);
+                    wm_log("Failed to allocate path.\n");
                     return false;
                 }
                 sprintf(newPath, "/%s", selection);
@@ -382,7 +451,7 @@ bool FileManager::fileClick(bool* redrawNeeded, uint8_t* redraw_description) {
                 size_t length = strlen(this->path) + strlen(selection) + 2; // old + "/" + name + '\0'
                 char* newPath = (char*)malloc(length);
                 if (!newPath) {
-                    serial_write_string("Failed to allocate path.\n", true, FAIL);
+                    wm_log("Failed to allocate path.\n");
                     return false;
                 }
                 sprintf(newPath, "%s/%s", this->path, selection);
@@ -397,7 +466,7 @@ bool FileManager::fileClick(bool* redrawNeeded, uint8_t* redraw_description) {
             freeFileList(this->files);
             this->files = newFiles;
         } else {
-            serial_write_string("Failed to load new directory.\n", true, FAIL);
+            wm_log("Failed to load new directory.\n");
             return false;
         }
         *(redraw_description) |= 0b00111000;
@@ -408,7 +477,7 @@ bool FileManager::fileClick(bool* redrawNeeded, uint8_t* redraw_description) {
             size_t len = strlen(fname);
             char* path = (char*)malloc(len + 2);
             if (!path) {
-                serial_write_string("Failed to allocate path buffer\n", FAIL);
+                wm_log("Failed to allocate path buffer\n");
                 return false;
             }
             path[0] = '/';
@@ -418,22 +487,30 @@ bool FileManager::fileClick(bool* redrawNeeded, uint8_t* redraw_description) {
             FILE* file = fopen(path, "r");
             free(path);
             if (!file || buffer_len == 0) {
-                serial_write_string("Failed to open WAV file.\n", false, FAIL);
+                wm_log("Failed to open WAV file.\n");
                 if (file) fclose(file);
                 return false;
             }
             char* buffer = (char*)malloc(buffer_len);
             fread(buffer, 1, buffer_len, file);
             fclose(file);
-            struct wav_info_t* wav_info = read_wav_info(buffer, buffer_len);
-            play_wav(wav_info, 0);
+            // sys_audio_play_wav copies buffer into its own kernel-owned
+            // allocation before returning, so it's safe to free ours right
+            // away -- see docs/DOCS.md ("mods/dev/syscall/syscall.cpp --
+            // fire-and-forget audio syscalls") for why this goes through a
+            // syscall instead of calling play_wav() directly (real AC97
+            // port I/O, needs to stay ring-0-reachable once this task is
+            // ring 1) and why this also fixes a real pre-existing
+            // use-after-free (the old code freed `buffer` immediately after
+            // play_wav() returned, even though play_wav() is asynchronous).
+            syscall(7 /* sys_audio_play_wav */, (uint32_t)buffer, buffer_len, 0, 0, 0);
             free(buffer);
         } else if (EndsWith(files[this->currentSelection].filename, ".mp3") == 1) {
             const char* fname = files[this->currentSelection].filename;
             size_t len = strlen(fname);
             char* path = (char*)malloc(len + 2);
             if (!path) {
-                serial_write_string("Failed to allocate path buffer\n", FAIL);
+                wm_log("Failed to allocate path buffer\n");
                 return false;
             }
             path[0] = '/';
@@ -443,36 +520,31 @@ bool FileManager::fileClick(bool* redrawNeeded, uint8_t* redraw_description) {
             FILE* file = fopen(path, "r");
             free(path);
             if (!file || buffer_len == 0) {
-                serial_write_string("Failed to open MP3 file.\n", false, FAIL);
+                wm_log("Failed to open MP3 file.\n");
                 if (file) fclose(file);
                 return false;
             }
             char* buffer = (char*)malloc(buffer_len);
             fread(buffer, 1, buffer_len, file);
             fclose(file);
-            struct mp3_info_t* mp3_info = read_mp3_info((uint8_t*)buffer, buffer_len);
-            if (mp3_info) {
-                play_mp3(mp3_info, 0);
-                // The AC97 IRQ refill callback reads straight from `buffer` for the whole
-                // playback duration, so it can't be freed until playback finishes.
-                while (AC97IsPlaying()) {
-                    asm volatile("hlt");
-                }
-            } else {
-                serial_write_string("Failed to parse MP3 file\n", false, FAIL);
-            }
+            // Fire-and-forget, same as the WAV branch above -- sys_audio_play_mp3
+            // parses and copies buffer into its own kernel-owned allocation
+            // before returning, so there's no need to block here (the old
+            // hlt-poll loop waiting on AC97IsPlaying() is gone) or wait to
+            // free our own buffer.
+            syscall(8 /* sys_audio_play_mp3 */, (uint32_t)buffer, buffer_len, 0, 0, 0);
             free(buffer);
         } else if (EndsWith(files[this->currentSelection].filename, ".elf") == 1) {
             openPath:
                 const char* fname = files[this->currentSelection].filename;
                 if (isElfAlreadyRunning(fname)) {
-                    serial_write_string("ELF: already running, ignoring launch request.\n", false, FAIL);
+                    wm_log("ELF: already running, ignoring launch request.\n");
                     return false;
                 }
                 size_t len = strlen(fname);
                 char* path = (char*)malloc(len + 2);
                 if (!path) {
-                    serial_write_string("Failed to allocate path buffer\n", FAIL);
+                    wm_log("Failed to allocate path buffer\n");
                     return false;
                 }
                 path[0] = '/';
@@ -482,7 +554,7 @@ bool FileManager::fileClick(bool* redrawNeeded, uint8_t* redraw_description) {
                 FILE* file = fopen(path, "r");
                 free(path);
             if (!file || buffer_len == 0) {
-                serial_write_string("Failed to open ELF file.\n", false, FAIL);
+                wm_log("Failed to open ELF file.\n");
                 if (file) fclose(file);
                 return false;
             }
@@ -497,7 +569,7 @@ bool FileManager::fileClick(bool* redrawNeeded, uint8_t* redraw_description) {
                 if (task) trackElfTask(fname, task);
                 else free(buffer);
             } else {
-                serial_write_string("Failed to load ELF (no entry point)\n", false, FAIL);
+                wm_log("Failed to load ELF (no entry point)\n");
                 free(buffer);
             }
         }
@@ -505,20 +577,33 @@ bool FileManager::fileClick(bool* redrawNeeded, uint8_t* redraw_description) {
     return true; // success
 }
 
+// Moves currentSelection to `next` and repaints. If `next` lands on the same
+// page as the old selection, only the two affected cells are redrawn (see
+// draw_option_cell()); a page-crossing move still needs the full
+// draw_options() pass since every visible cell's contents change.
+void FileManager::moveSelection(int next) {
+    FileGridLayout g = computeGridLayout();
+    int old = this->currentSelection;
+    this->currentSelection = next;
+    if (old / g.capacityPerPage == next / g.capacityPerPage) {
+        draw_option_cell(old);
+        draw_option_cell(next);
+    } else {
+        this->redraw(0b00111000);
+    }
+}
+
 bool FileManager::onKeyboard(char key, bool shift, bool meta, unsigned char scancode) {
     bool redrawNeeded = false; // prevents other keys from redrawing.
     uint8_t redraw_description = 0;
     if (key == 's') {
         if (this->currentSelection + 1 < this->fileCount) {
-            this->currentSelection++;
-            // Same bits as the click handler above -- background must be cleared before the new glyph.
-            redraw_description |= 0b00111000;
+            moveSelection(this->currentSelection + 1);
             redrawNeeded = true;
         }
     } else if (key == 'w') {
         if (this->currentSelection > 0) {
-            this->currentSelection--;
-            redraw_description |= 0b00111000;
+            moveSelection(this->currentSelection - 1);
             redrawNeeded = true;
         }
     } else if (key == 'd') {
@@ -530,8 +615,7 @@ bool FileManager::onKeyboard(char key, bool shift, bool meta, unsigned char scan
         int next = this->currentSelection + g.rowsPerColumn;
         if (next >= this->fileCount) next = this->fileCount - 1;
         if (next != this->currentSelection && next >= 0) {
-            this->currentSelection = next;
-            redraw_description |= 0b00111000;
+            moveSelection(next);
             redrawNeeded = true;
         }
     } else if (key == 'a') {
@@ -539,15 +623,12 @@ bool FileManager::onKeyboard(char key, bool shift, bool meta, unsigned char scan
         int prev = this->currentSelection - g.rowsPerColumn;
         if (prev < 0) prev = 0;
         if (prev != this->currentSelection) {
-            this->currentSelection = prev;
-            redraw_description |= 0b00111000;
+            moveSelection(prev);
             redrawNeeded = true;
         }
     } else if (key == '\n') {
         if (fileClick(&redrawNeeded, &redraw_description) == false) return false;
-    }
-    if (redrawNeeded) {
-        this->redraw(redraw_description);
+        if (redrawNeeded) this->redraw(redraw_description);
     }
     return redrawNeeded;
 }

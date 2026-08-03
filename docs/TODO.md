@@ -18,16 +18,104 @@ hardware double-buffering fix for the framebuffer itself) are also done
 architecture work
 (ring-transition mechanism, then the syscall gate raised to DPL=3 with
 `sys_read`/`sys_write`/`sys_open` hardened against a ring-3 caller) are
-done and boot-verified; the next phases are: move `wingman`/`fontman`/
-`mp3`/`chorus`/`Explorer` to ring 1, build real x86 call gates for Level 2
-→ Level 1 (no gate at all for Level 2 → Level 0 hardware access), and only
-then tackle Level 2 program internals (per-program memory region,
-`elf_spawn()`'s ELF loader rework — `elf_exports[]` currently hands
-ELF-loaded code raw kernel function pointers, bypassing even the existing
-`int 0x80` path, and will need closing before this is safe). See
-`docs/DOCS.md` ("mods/dev/gdt/gdt.cpp — ring-transition GDT/TSS (Phase
-0)" and "mods/dev/syscall/syscall.cpp — ring-3 syscall gate (Phase 1)")
-for the full design and what's already built.
+done and boot-verified; the longer-term next phases are: move
+`wingman`/`fontman`/`mp3`/`chorus`/`Explorer` to ring 1, build real x86
+call gates for Level 2 → Level 1 (no gate at all for Level 2 → Level 0
+hardware access), and only then tackle Level 2 program internals
+(per-program memory region, `elf_spawn()`'s ELF loader rework —
+`elf_exports[]` currently hands ELF-loaded code raw kernel function
+pointers, bypassing even the existing `int 0x80` path, and will need
+closing before this is safe). See `docs/DOCS.md` ("mods/dev/gdt/gdt.cpp —
+ring-transition GDT/TSS (Phase 0)" and "mods/dev/syscall/syscall.cpp —
+ring-3 syscall gate (Phase 1)") for the full design and what's already
+built.
+
+**Current focus:** "Move Wingman to ring 1" (below) is now DONE — Wingman's
+real input-worker task runs at ring 1, boot-verified. Next: third-party
+ELF window creation, now that there's a real Level 1 to build the Level
+2 → Level 1 call gate toward — see "Wingman: third-party ELF window
+creation" below. Still planned as a real syscall-style API (not
+`elf_exports[]`), but should go through a call gate into ring-1 Wingman
+once that mechanism exists, not a Level-0 `int 0x80` syscall as originally
+sketched — see that section for the updated plan.
+
+---
+
+## Move Wingman to ring 1 — DONE
+
+`wingman_spawn_input_worker()` (`mods/core/wingman/wingman.cpp`) now
+spawns the real input-worker task at `ring=1`, boot-verified: desktop
+renders, mouse/keyboard interaction, window focus/drag, MessageBox's
+"Initialize" button, and Explorer directory navigation all work correctly
+from ring 1 with zero panics/faults. See `docs/DOCS.md` ("Move Wingman to
+ring 1") for the full writeup — `task_create()`'s new `ring==1` branch,
+`sys_wingman_present`/the fire-and-forget audio syscalls/
+`sys_wingman_wait_event` (wrapping the port-I/O/`hlt`/`cli`-touching
+operations Wingman used to call directly), and the `mods/dev/spinlock.h`
+allocator-locking fix (`malloc`/`free`/`stdio`/`vfs`/`ramfs` all moved off
+`cli`-based `enter_critical()` onto a real atomic spinlock, since ring>0
+code can't execute `cli` at all).
+
+**Follow-up items surfaced by this work, not fixed here:**
+- `mods/dev/net/arp.cpp`'s `arp_table[]`/`arp_table_size`/`arp_table_curr`
+  have no critical section at all, despite being touched from both the
+  RTL8139 RX IRQ (`handlePacket()`) and task-context IP sends
+  (`lookup()`/`lookupAdd()`) — a real, pre-existing race, found while
+  auditing every `enter_critical()` call site for the spinlock work.
+  Unrelated to ring 1, not touched by Wingman.
+- `sys_audio_play_wav`/`sys_audio_play_mp3`'s kernel-owned buffer copy
+  (and the `wav_info_t`/`mp3_info_t` structs `read_wav_info`/
+  `read_mp3_info` allocate) is never freed — deliberate for now (matches
+  the pre-existing code, which never freed those structs either), but a
+  real completion callback wired into `AC97StopPlayback()` would fix the
+  per-play leak properly.
+- `sched_lock()`/`sched_unlock()` are still `cli`-based (their own
+  `g_sched_lock` increment/decrement) — not currently called by any
+  ring-1 Wingman code, so out of scope here, but would need the same
+  spinlock treatment if that ever changes.
+- `mods/dev/spinlock.h`'s spin-wait has no `hlt`/yield — busy-waits on
+  contention. Correctness-safe (round-robin always eventually reschedules
+  the holder) but wastes CPU under contention; a `task_block()`-based wait
+  would be a nicer future version of the primitive.
+
+---
+
+## Wingman: third-party ELF window creation
+
+Not started — planned, see
+`/Users/kingundead/.claude/plans/let-s-take-a-break-enchanted-cherny.md`
+for the full design (note: written before the ring-1 move above landed,
+so its "new int 0x80 syscall" framing is superseded by the "current focus"
+note above — the destination API shape needs revisiting once Level 2 →
+Level 1 call gates exist, rather than adding more Level-0 syscalls for
+this). Goal: a separate `.elf` binary (à la `main.asm`/`main.elf`, the
+only userspace-ELF precedent in this repo today) can call new syscalls to
+create a Wingman window, blit a whole ARGB framebuffer into it, poll for
+keyboard/mouse events, and close it — without being statically linked into
+the kernel the way `FileManager`/`MessageBox`/`WidgetDemo` are.
+
+- [ ] New syscalls in `syscall_table[]` (`mods/dev/syscall/syscall.cpp`):
+      `sys_wingman_create_window`, `sys_wingman_blit`,
+      `sys_wingman_poll_event`, `sys_wingman_close_window`.
+- [ ] New `mods/core/wingman/wingman_syscall.h`/`.cpp` implementing them:
+      an `ExternalApp : public WingmanApp` whose input delegates push
+      events to a ring buffer instead of drawing, a handle table with
+      per-task ownership (unlike `syscall_fd_table[]`'s already-flagged
+      ownership gap), and a `wingman_get_manager()` accessor for the
+      currently-`static` global `wm` in `wingman.cpp`.
+- [ ] Blit path presents via `WindowManager::composite()` +
+      `redraw_screen_rect()`, the same sequence
+      `handleMouseEvent()`/`handleKeyboardEvent()` already end with.
+- [ ] Best-effort window cleanup on `sys_exit()`; abnormal task death
+      (crash/kill, never reaching `sys_exit`) still leaks the window —
+      known limitation, same shape as the existing `syscall_fd_table[]`
+      ownership gap, not fixed here (needs a task-death hook that doesn't
+      exist yet — candidate future item once the tasking reaper supports
+      per-task exit callbacks).
+- [ ] Small NASM test program (this repo has no userspace C toolchain)
+      exercising the full syscall set, boot-verified alongside the
+      existing Explorer/MessageBox/WidgetDemo windows.
+- [ ] `docs/DOCS.md` writeup once implemented.
 
 ---
 
@@ -493,11 +581,15 @@ Same "shared mutable state touched from both IRQ and mainline, no guard"
 shape as the AC97 race and the already-hardened malloc/allocator/VFS/
 ramfs/scheduler-lock work — just in places that pass didn't cover:
 
-- `mods/std/stdio.cpp` — `fseek()`/`fread()`/`fwrite()` mutate
+- ~~`mods/std/stdio.cpp` — `fseek()`/`fread()`/`fwrite()` mutate
   `file_table[fd].position` and `node->size` with no
   `enter_critical()`/`exit_critical()`, even though `alloc_fd()`/
   `fclose()` in the same file already got one. Reachable from the
-  syscall path too.
+  syscall path too.~~ — DONE. Each function's full read-modify-write
+  sequence (not just the final store) is now wrapped in one
+  `enter_critical()`/`exit_critical()` pair, matching `alloc_fd()`/
+  `fclose()`'s existing style. See `docs/DOCS.md` ("`mods/std/stdio.cpp` —
+  fseek()/fread()/fwrite() critical sections").
 - `mods/dev/syscall/syscall.cpp` — `syscall_fd_table[]` and the
   `stdin_buf_*`/`stdin_line_done` globals are touched by
   `sys_read`/`sys_write`/`sys_open`/`sys_close` *and* by a keyboard-IRQ
@@ -543,27 +635,47 @@ it's revisited.
   `get_pixel()`/`draw_pixel()` per pixel across the whole 1024x768
   framebuffer (~780K operations).~~ — DONE. Now calls a new
   `scroll_framebuffer_up()` (`vbe.cpp`), which uses `memmove()`.
-- `mods/core/wingman/manager.cpp` `composite()` — still reads the
+- ~~`mods/core/wingman/manager.cpp` `composite()` — still reads the
   destination pixel unconditionally before calling `blend()`, even when
   `blend()`'s own fast paths (fully opaque/fully transparent source)
-  would ignore it entirely. Minor next to the dirty-rect fix below, not
-  yet done. (The "clears and fully re-blends the entire screen on every
-  redraw" half of this item is DONE — see "Recently completed".)
-- `mods/core/wingman/apps/explorer/explorer.cpp` `readDirectory()` —
+  would ignore it entirely.~~ — DONE, along with two related fixes found
+  at the same time: `window_corner_coverage()` was called (and re-clamped
+  its radius) for every pixel in a window's blit, including the vast
+  majority that are nowhere near a corner; and a fully-transparent source
+  pixel still triggered a `screen->pixels[]` write of an unchanged value.
+  See `docs/DOCS.md` ("`mods/core/wingman/manager.cpp` — composite()
+  hot-path optimizations").
+- ~~`mods/core/wingman/apps/explorer/explorer.cpp` `readDirectory()` —
   counts entries then fills them in two separate passes, and since
   `ramfs_readdir()` itself walks the linked list from the head per index,
   the whole listing is O(n²), doubled, and it re-runs on every
-  navigation.
-- `explorer.cpp` `draw_options()` — an arrow-key press (changing only the
+  navigation.~~ — DONE. `readDirectory()` is now a single pass with a
+  growable array; `ramfs_readdir()` also gained a sequential-access cursor
+  cache so a monotonically increasing idx resumes instead of rescanning
+  from the head. See `docs/DOCS.md` ("`mods/dev/ramfs/ramfs.cpp` —
+  readdir sequential-access cache" and "`mods/core/wingman/apps/explorer/
+  explorer.cpp` — readDirectory() single pass").
+- ~~`explorer.cpp` `draw_options()` — an arrow-key press (changing only the
   selection highlight) redraws every icon and every character of every
-  filename, not just the old and new selected rows.
+  filename, not just the old and new selected rows.~~ — DONE. Selection
+  moves within the same page now call the new `draw_option_cell()` for
+  just the old and new selected cells instead of `draw_options()`'s full
+  page redraw; a page-crossing move still does the full redraw since every
+  visible cell's contents change. See `docs/DOCS.md` ("`mods/core/wingman/
+  apps/explorer/explorer.cpp` — draw_options() targeted cell redraw").
 
 #### Drivers/networking performance
 
-- `mods/dev/net/ip.cpp` `sendPacket()` — blocking ARP resolution: on a
+- ~~`mods/dev/net/ip.cpp` `sendPacket()` — blocking ARP resolution: on a
   cache miss it retries up to 5x with `timer_wait(200)`, so a single
   outbound packet to an unresolved host can stall the entire single-core
-  kernel for up to ~1 second.
+  kernel for up to ~1 second.~~ — DONE, and turned out worse than
+  described: the retry loop is reachable from RTL8139 RX-IRQ context
+  (interrupts disabled), where `timer_wait()`'s `hlt`-wait can never wake —
+  a latent permanent hang, not just a stall. Fixed with a fail-fast guard
+  (`are_interrupts_enabled()`) plus a shrunk retry window (5×200ms →
+  3×100ms). See `docs/DOCS.md` ("`mods/dev/net/ip.cpp` — ARP-miss fail-fast
+  guard and shrunk retry window").
 - `mods/dev/serial/serial.cpp` — every log call is a per-byte busy-wait
   chain on the UART, and `serial_write_time()` (prepended by default)
   does a full CMOS/RTC read plus 6 `itoa()` calls per log line. Used
@@ -573,10 +685,18 @@ it's revisited.
   traffic from the same host keeps appending duplicate entries instead of
   updating in place, wasting capacity and lengthening the linear-scan
   lookup over time.
-- `rtl8139.cpp` / `ip.cpp` / `udp.cpp` — malloc/free churn per packet (a
+- ~~`rtl8139.cpp` / `ip.cpp` / `udp.cpp` — malloc/free churn per packet (a
   fresh heap alloc for every RX packet, a fresh scratch buffer for every
   UDP checksum, a fresh buffer for every IP send) instead of reusing
-  preallocated buffers.
+  preallocated buffers.~~ — DONE. New `mods/dev/net/netbuf.h` provides
+  small fixed-size buffer pools (`NETBUF_DECLARE_POOL`), wired into the RX
+  copy-out and TX frame-assembly paths in `rtl8139.cpp`, `ip.cpp`'s packet
+  buffer, `udp.cpp`'s send buffer and checksum scratch buffer, and
+  `arp.cpp`'s request buffer. Also closed two related, already-documented
+  `rtl8139.cpp` audit findings as a direct consequence of bounding buffer
+  sizes: the unbounded `RTL8139_SEND_PACKET()` stack VLA (finding #1) and
+  the unvalidated NIC-reported RX length (finding #2). See `docs/DOCS.md`
+  ("`mods/dev/net/netbuf.h` — preallocated packet buffer pools").
 - `ac97.cpp`/`wav.cpp`/`chorus.cpp` — hand-rolled copy/zero loops
   reinventing `memcpy`/`memset`, plus per-sample-frame byte-at-a-time
   stores where one word store would do.

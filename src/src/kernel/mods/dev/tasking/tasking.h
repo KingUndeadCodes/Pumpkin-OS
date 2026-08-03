@@ -18,7 +18,7 @@ typedef struct task {
     task_state_t state;
     uint32_t pid;
     void* stack_base;         // malloc'd stack to free on reap; NULL for statically-allocated stacks (never freed)
-    uint8_t  ring;             // target CPL: 0 for every existing task, 3 for a ring-3 task
+    uint8_t  ring;             // target CPL: 0 for most tasks, 1 for ring-1 ("trusted software"), 3 for a ring-3 task
     uint32_t kernel_stack_top; // written into TSS.ESP0 whenever this task is current
 } task_t;
 
@@ -33,7 +33,9 @@ void tasking_init(void);
 // task") for why the idle task is the one caller that needs this.
 // See docs/DOCS.md ("mods/dev/tasking/tasking.cpp -- ring-transition
 // GDT/TSS") for ring/user_stack_top -- ring 0 (the default) is unchanged
-// from before this existed; ring 3 needs user_stack_top set.
+// from before this existed; ring 1 and ring 3 both need user_stack_top set
+// (their own execution stack, distinct from stack_mem/kernel_stack_top,
+// which is only ever used as the ESP0 target for a trap back into ring 0).
 task_t* task_create(void (*entry)(void*), void* arg, void* stack_mem,
                      bool enqueue = true, uint8_t ring = 0, void* user_stack_top = NULL);
 

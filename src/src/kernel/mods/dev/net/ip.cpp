@@ -1,6 +1,7 @@
 #include "ip.h"
 #include "arp.h"
 #include "udp.h"
+#include "netbuf.h"
 #include "../port.cpp"
 #include "../serial/serial.h"
 #include "../pci/drivers/rtl8139.h"
@@ -8,6 +9,8 @@
 
 uint8_t my_ip[] = {10, 0, 2, 14};
 uint8_t zero_hardware_addr[] = {0,0,0,0,0,0};
+
+NETBUF_DECLARE_POOL(ip_pool, 4)
 
 // https://raw.githubusercontent.com/szhou42/osdev/refs/heads/master/src/kernel/network/ip.c
 // https://raw.githubusercontent.com/szhou42/osdev/refs/heads/master/src/include/ip.h
@@ -33,7 +36,15 @@ namespace InternetProtocol {
         return ret;
     };
     bool sendPacket(uint8_t* dst_ip, void* data, int len, uint8_t protocol) {
-        ip_packet_t* packet = (ip_packet_t*)malloc(sizeof(ip_packet_t) + len);
+        if (sizeof(ip_packet_t) + len > NETBUF_SLOT_SIZE) {
+            serial_write_string("IP: packet too large for pool buffer; dropping.\n", false, FAIL);
+            return false;
+        }
+        ip_packet_t* packet = (ip_packet_t*)ip_pool_alloc(sizeof(ip_packet_t) + len);
+        if (!packet) {
+            serial_write_string("IP: buffer pool exhausted; dropping packet.\n", false, FAIL);
+            return false;
+        }
         memset(packet, 0, sizeof(ip_packet_t));
         packet->version = IP_IPV4;
         // 5 * 4 = 20 byte
@@ -66,20 +77,33 @@ namespace InternetProtocol {
         // request and retry with a real delay between attempts, bailing out (instead of spinning
         // forever) if nothing answers after a handful of tries.
         uint8_t dst_hardware_addr[6];
-        int arp_attempts = 5;
-        while (!AddressResolutionProtocol::lookup(dst_hardware_addr, dst_ip)) {
-            if (arp_attempts <= 0) {
-                serial_write_string("IP: ARP resolution timed out; dropping packet.\n", false, FAIL);
-                free(packet);
+        if (!AddressResolutionProtocol::lookup(dst_hardware_addr, dst_ip)) {
+            // timer_wait()'s hlt-loop only ever resumes via a timer interrupt --
+            // if we got here with interrupts already disabled (e.g. a reply-send
+            // nested inside the RTL8139 RX IRQ handler, see docs/DOCS.md), no
+            // interrupt including the timer can ever fire, and hlt would hang
+            // the machine permanently instead of just blocking. Fail fast
+            // instead of retrying.
+            if (!are_interrupts_enabled()) {
+                serial_write_string("IP: ARP miss with interrupts disabled; dropping packet instead of blocking.\n", false, FAIL);
+                ip_pool_free(packet);
                 return false;
             }
-            AddressResolutionProtocol::sendPacket(zero_hardware_addr, dst_ip);
-            arp_attempts--;
-            timer_wait(200); // give a reply time to arrive before retrying
+            int arp_attempts = 3;
+            while (!AddressResolutionProtocol::lookup(dst_hardware_addr, dst_ip)) {
+                if (arp_attempts <= 0) {
+                    serial_write_string("IP: ARP resolution timed out; dropping packet.\n", false, FAIL);
+                    ip_pool_free(packet);
+                    return false;
+                }
+                AddressResolutionProtocol::sendPacket(zero_hardware_addr, dst_ip);
+                arp_attempts--;
+                timer_wait(100); // give a reply time to arrive before retrying
+            }
         }
         serial_write_string("IP Packet Sent!\n");
         ethernet_send_packet(dst_hardware_addr, (unsigned char*)packet, htons(packet->length), ETHERNET_TYPE_IP);
-        free(packet);
+        ip_pool_free(packet);
         return true;
     };
     void handlePacket(ip_packet_t* packet, uint8_t* src_mac) {

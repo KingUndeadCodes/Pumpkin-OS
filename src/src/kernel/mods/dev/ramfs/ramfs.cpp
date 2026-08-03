@@ -1,6 +1,16 @@
 #include "ramfs.h"
+#include "../spinlock.h"
 #include <stdlib.h>
 #include <string.h>
+
+// See docs/DOCS.md ("mods/dev/spinlock.h") -- the node/block/dirent lists
+// this file guards are confirmed touched only by task context, never an
+// IRQ handler, so a spinlock (not cli/sti) is sufficient and, unlike
+// enter_critical(), also safe to call from ring>0 code. Unlike cli-based
+// enter_critical(), this spinlock is NOT reentrant -- ramfs_create_node()
+// below inlines its own duplicate-name check rather than calling
+// ramfs_finddir() (which takes this same lock) while already holding it.
+static spinlock_t g_ramfs_lock = 0;
 
 typedef struct ramfs_block ramfs_block_t;
 struct ramfs_block {
@@ -34,6 +44,17 @@ typedef struct {
 static int ramfs_readdir(vfs_node_t* node, size_t idx, struct dirent* out);
 static vfs_node_t* ramfs_finddir(vfs_node_t* node, const char* name);
 static vfs_node_t* ramfs_create_node(vfs_node_t* parent, const char* name, int type, int permissions);
+
+// Every caller walks a directory with idx = 0, 1, 2, ... in order (see
+// explorer.cpp's readDirectory()), but `children` is a singly linked list --
+// restarting the walk from the head on every call makes a full listing
+// O(n^2). Caching the last (node, idx, entry) lets a monotonically
+// increasing idx resume from where the previous call left off instead of
+// rescanning. See docs/DOCS.md ("mods/dev/ramfs/ramfs.cpp -- readdir
+// sequential-access cache").
+static vfs_node_t* readdir_cache_node = nullptr;
+static size_t readdir_cache_idx = 0;
+static ramfs_dirent_t* readdir_cache_entry = nullptr;
 
 static void safe_strncpy(char *dst, const char *src, size_t n) {
     if (n == 0) return;
@@ -82,8 +103,8 @@ static void ramfs_free_file_blocks(ramfs_node_data_t* d) {
 static size_t ramfs_read(vfs_node_t* node, size_t offset, size_t size, void* buf) {
     if (!node || !buf) return 0;
     ramfs_node_data_t* d = (ramfs_node_data_t*)node->fs_data;
-    unsigned long flags = enter_critical();
-    if (offset >= node->size) { exit_critical(flags); return 0; }
+    spinlock_acquire(&g_ramfs_lock);
+    if (offset >= node->size) { spinlock_release(&g_ramfs_lock); return 0; }
     if (offset + size > node->size) size = node->size - offset;
 
     size_t remaining = size;
@@ -101,7 +122,7 @@ static size_t ramfs_read(vfs_node_t* node, size_t offset, size_t size, void* buf
         blk = blk->next;
     }
     size_t result = size - remaining;
-    exit_critical(flags);
+    spinlock_release(&g_ramfs_lock);
     return result;
 }
 
@@ -109,12 +130,12 @@ static size_t ramfs_write(vfs_node_t* node, size_t offset, size_t size, const vo
     if (!node || !buf) return 0;
     ramfs_node_data_t* d = (ramfs_node_data_t*)node->fs_data;
 
-    unsigned long flags = enter_critical();
+    spinlock_acquire(&g_ramfs_lock);
     size_t needed_blocks = (offset + size + RAMFS_BLOCK_SIZE - 1) / RAMFS_BLOCK_SIZE;
     if (ramfs_grow_file(d, needed_blocks) < 0) {
         // Out of memory partway through growth -- clamp to what we actually got.
         size_t available = d->file.block_count * RAMFS_BLOCK_SIZE;
-        if (offset >= available) { exit_critical(flags); return 0; }
+        if (offset >= available) { spinlock_release(&g_ramfs_lock); return 0; }
         if (offset + size > available) size = available - offset;
     }
 
@@ -135,7 +156,7 @@ static size_t ramfs_write(vfs_node_t* node, size_t offset, size_t size, const vo
 
     size_t written = size - remaining;
     if (offset + written > node->size) node->size = offset + written;
-    exit_critical(flags);
+    spinlock_release(&g_ramfs_lock);
     return written;
 }
 
@@ -176,24 +197,29 @@ static vfs_node_t* ramfs_create_node(vfs_node_t* parent_node, const char* name, 
     if (!parent_node || !name || parent_node->type != VFS_NODE_DIR) return NULL;
     ramfs_node_data_t* pd = (ramfs_node_data_t*)parent_node->fs_data;
 
-    unsigned long flags = enter_critical();
+    spinlock_acquire(&g_ramfs_lock);
 
-    if (ramfs_finddir(parent_node, name)) {
-        exit_critical(flags);
-        serial_write_string("ramfs: create duplicate\n");
-        return NULL;
+    // Inlined duplicate-name check -- NOT a call to ramfs_finddir(), which
+    // takes this same lock: spinlock_acquire() is not reentrant the way
+    // the cli-based enter_critical() it replaced was (see docs/DOCS.md).
+    for (ramfs_dirent_t* e = pd->dir.children; e; e = e->next) {
+        if (strcmp(e->node->name, name) == 0) {
+            spinlock_release(&g_ramfs_lock);
+            serial_write_string("ramfs: create duplicate\n");
+            return NULL;
+        }
     }
 
     vfs_node_t* node = ramfs_alloc_node(parent_node, name, type, permissions);
     if (!node) {
-        exit_critical(flags);
+        spinlock_release(&g_ramfs_lock);
         serial_write_string("ramfs: out of memory creating node\n");
         return NULL;
     }
 
     ramfs_dirent_t* entry = (ramfs_dirent_t*)malloc(sizeof(ramfs_dirent_t));
     if (!entry) {
-        exit_critical(flags);
+        spinlock_release(&g_ramfs_lock);
         free(node->fs_data);
         free(node);
         return NULL;
@@ -202,38 +228,55 @@ static vfs_node_t* ramfs_create_node(vfs_node_t* parent_node, const char* name, 
     entry->next = pd->dir.children;
     pd->dir.children = entry;
     pd->dir.child_count++;
-    exit_critical(flags);
+    // New entries are prepended at the head, which shifts every existing
+    // entry's idx by one -- invalidate the readdir cursor cache so a stale
+    // idx mapping can't be resumed from.
+    readdir_cache_node = nullptr;
+    spinlock_release(&g_ramfs_lock);
     return node;
 }
 
 static int ramfs_readdir(vfs_node_t* node, size_t idx, struct dirent* out) {
     if (!node || !out) return -1;
     ramfs_node_data_t* d = (ramfs_node_data_t*)node->fs_data;
-    unsigned long flags = enter_critical();
-    size_t i = 0;
-    for (ramfs_dirent_t* e = d->dir.children; e; e = e->next, i++) {
+    spinlock_acquire(&g_ramfs_lock);
+    ramfs_dirent_t* e;
+    size_t i;
+    if (readdir_cache_node == node && readdir_cache_entry != nullptr && idx == readdir_cache_idx + 1) {
+        e = readdir_cache_entry->next;
+        i = idx;
+    } else {
+        e = d->dir.children;
+        i = 0;
+    }
+    for (; e; e = e->next, i++) {
         if (i == idx) {
             safe_strncpy(out->d_name, e->node->name, VFS_MAX_NAME);
             out->d_type = e->node->type;
-            exit_critical(flags);
+            readdir_cache_node = node;
+            readdir_cache_idx = idx;
+            readdir_cache_entry = e;
+            spinlock_release(&g_ramfs_lock);
             return 0;
         }
     }
-    exit_critical(flags);
+    // idx out of range -- invalidate so a later fresh pass over this node rescans from the head.
+    readdir_cache_node = nullptr;
+    spinlock_release(&g_ramfs_lock);
     return -1;
 }
 
 static vfs_node_t* ramfs_finddir(vfs_node_t* node, const char* name) {
     if (!node || !name) return NULL;
     ramfs_node_data_t* d = (ramfs_node_data_t*)node->fs_data;
-    unsigned long flags = enter_critical();
+    spinlock_acquire(&g_ramfs_lock);
     for (ramfs_dirent_t* e = d->dir.children; e; e = e->next) {
         if (strcmp(e->node->name, name) == 0) {
-            exit_critical(flags);
+            spinlock_release(&g_ramfs_lock);
             return e->node;
         }
     }
-    exit_critical(flags);
+    spinlock_release(&g_ramfs_lock);
     return NULL;
 }
 
@@ -245,10 +288,10 @@ int ramfs_delete_node(vfs_node_t* node) {
     vfs_node_t* parent_node = d->parent;
     if (!parent_node) return -1; // can't delete root
 
-    unsigned long flags = enter_critical();
+    spinlock_acquire(&g_ramfs_lock);
 
     if (node->type == VFS_NODE_DIR && d->dir.child_count != 0) {
-        exit_critical(flags);
+        spinlock_release(&g_ramfs_lock);
         return -1; // must be empty
     }
 
@@ -256,15 +299,19 @@ int ramfs_delete_node(vfs_node_t* node) {
     ramfs_dirent_t** link = &pd->dir.children;
     while (*link && (*link)->node != node) link = &(*link)->next;
     if (!*link) {
-        exit_critical(flags);
+        spinlock_release(&g_ramfs_lock);
         return -1;
     }
 
     ramfs_dirent_t* entry = *link;
     *link = entry->next;
+    // The readdir cursor cache above may hold a pointer to this exact entry (or
+    // one after it, whose idx mapping is now shifted) -- invalidate unconditionally
+    // rather than trying to prove it's safe.
+    readdir_cache_node = nullptr;
     free(entry);
     if (pd->dir.child_count) pd->dir.child_count--;
-    exit_critical(flags);
+    spinlock_release(&g_ramfs_lock);
 
     if (node->type == VFS_NODE_FILE) ramfs_free_file_blocks(d);
     free(d);

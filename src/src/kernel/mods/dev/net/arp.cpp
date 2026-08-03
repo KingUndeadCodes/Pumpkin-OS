@@ -1,10 +1,13 @@
 #include "arp.h"
 #include "ip.h"
+#include "netbuf.h"
 #include "../pci/drivers/rtl8139.h"
 #include "../serial/serial.h"
 
 #define ARP_REQUEST 1
 #define ARP_REPLY 2
+
+NETBUF_DECLARE_POOL(arp_pool, 4)
 
 // https://github.com/szhou42/osdev/blob/master/src/kernel/network/arp.c
 // https://github.com/szhou42/osdev/blob/master/src/include/arp.h#L20
@@ -63,7 +66,8 @@ namespace AddressResolutionProtocol {
         if(arp_table_curr >= 512) arp_table_curr = 0;
     }
     void sendPacket(uint8_t* dst_hardware_addr, uint8_t* dst_protocol_addr) {
-        arp_packet_t* arp_packet = (arp_packet_t*)malloc(sizeof(arp_packet_t));
+        arp_packet_t* arp_packet = (arp_packet_t*)arp_pool_alloc(sizeof(arp_packet_t));
+        if (!arp_packet) return;
         uint8_t* macAddress = RTL8139_MAC_ADDR();
         memcpy(arp_packet->src_hardware_addr, macAddress, 6);
         memcpy(arp_packet->src_protocol_addr, my_ip, 4);
@@ -81,7 +85,7 @@ namespace AddressResolutionProtocol {
         // Now send it with ethernet
         ethernet_send_packet(broadcast_mac_address, (uint8_t*)arp_packet, sizeof(arp_packet_t), 0x0806);
         // Free the arp_packet
-        free(arp_packet);
+        arp_pool_free(arp_packet);
     }
     int lookup(uint8_t * ret_hardware_addr, uint8_t * ip_addr) {
         uint32_t ip_entry = *((uint32_t*)(ip_addr));

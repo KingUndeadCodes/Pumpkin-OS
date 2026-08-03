@@ -1,8 +1,23 @@
 # Pumpkin-OS — Design Notes
 
-Longer "why" rationale that would otherwise bloat the source as multi-line
-comments. Each entry here has a single-line comment back in the source
-pointing to its section below.
+This is a running log of *why* the code is the way it is, for the parts
+where the reasoning isn't obvious from reading the code itself. It exists
+so that rationale doesn't have to bloat the source as multi-line comments:
+each entry here has a short pointer comment back in the source (usually
+`// See docs/DOCS.md ("<section title>")`) so you land here from the code,
+not the other way around — this file is not meant to be read top-to-bottom.
+
+Sections are appended chronologically, one per topic/file, as work happens
+— it's a growing history, not a spec of current behavior. Some entries
+describe something that was later changed or removed entirely; where that
+happened, the entry says so explicitly rather than being deleted, so the
+reasoning that led to a later reversal isn't lost. If you want to know
+whether something here still reflects the live code, check the file/line
+it references, not just the entry's title.
+
+This complements `docs/TODO.md`, not overlaps it: TODO.md tracks what
+*isn't* done yet (a backlog); this file explains why the parts that *are*
+done ended up built the way they did.
 
 ---
 
@@ -2443,6 +2458,48 @@ found the slot makes "find a free slot" and "claim it" one atomic step.
 `fclose()`'s corresponding `in_use = 0` clear is guarded too, matching
 `free_phys_page()`'s treatment of the physical page bitmap.
 
+## `mods/std/stdio.cpp` — fseek()/fread()/fwrite() critical sections
+
+Same gap as `alloc_fd()`'s pre-fix race, just in the three functions that
+actually move a file's read/write cursor: `fseek()`, `fread()`, and
+`fwrite()` mutated `file_table[fd].position` and (for `fwrite()`)
+`node->size` with no `enter_critical()`/`exit_critical()` at all, even
+though `alloc_fd()`/`fclose()` in this same file already got one.
+Reachable from task context via `sys_read`/`sys_write`
+(`mods/dev/syscall/syscall.cpp`), not just internal callers -- two tasks
+(or one task preempted mid-call) operating on the same fd could race on
+`position`/`size`, corrupting either value or reading/writing at a stale
+offset.
+
+Fixed by wrapping each function's full read-modify-write sequence -- not
+just the final store -- in one `enter_critical()`/`exit_critical()` pair,
+matching `alloc_fd()`/`fclose()`'s existing style:
+
+- `fseek()`: the `node->size`/`file_table[fd].position` reads used to
+  compute the new position, the bounds check against `node->size`, and
+  the `file_table[fd].position`/`stream->position` writes are all inside
+  one section now -- `node` itself is only ever set once at
+  `fopen()`/`fclose()` and never mutated in place, so reading
+  `file_table[fd].node` before the lock is fine; the actual race is
+  purely on `position`/`size`.
+- `fread()`: the `file_table[fd].position` read (the offset passed to
+  `vfs_read()`), the `vfs_read()` call itself, and the
+  `file_table[fd].position`/`stream->position` update afterward are all
+  inside one section, since the offset used for the read and the position
+  update afterward have to stay consistent with each other. This nests a
+  further `enter_critical()` inside `vfs_read()`/ramfs's own internal
+  locking (see below) -- already an established safe pattern in this
+  codebase.
+- `fwrite()`: same shape as `fread()`, plus the `node->size` growth
+  check/update, the other piece of shared state named in the original
+  bug report.
+
+No signature or behavior changes -- same return values, same error paths,
+just the existing logic now atomic. Boot-tested: RAMFS copy, `kmsglog`
+writes/reads, and Explorer's directory listing (all real `fread()`/
+`fwrite()`/`fseek()` traffic during a normal boot) still work with zero
+panics/faults in the serial log.
+
 ---
 
 ## `mods/dev/ramfs/ramfs.cpp`
@@ -4472,3 +4529,471 @@ the DPL flip, `is_user_accessible()`, and the `syscall_buf_ok()` gate.
   write any other task's fd by guessing its number. Real gap, but
   pre-existing (not introduced by ring 3 — even today's ring-0-only tasks
   share it), so not fixed here.
+
+## `mods/core/wingman/manager.cpp` — composite() hot-path optimizations
+
+Three related fixes to `WindowManager::composite()`'s per-window blit loop,
+found together during a performance pass (see `docs/TODO.md` "GUI rendering
+performance"):
+
+1. **Per-pixel corner-coverage calls on the whole blit.** The old loop called
+   `window_corner_coverage()` for every pixel in a window's dirty region,
+   including the interior — which is nowhere near a corner and always
+   returns 255. `composite()` now clamps the corner radius once per window
+   (hoisted out of `window_corner_coverage()`'s own per-call clamp, which
+   used to redo the same `min(radius, width/2)`/`min(radius, height/2)` work
+   on every pixel) and splits each row into up to three spans: a left corner
+   band, an opaque middle stretch, and a right corner band. Only the two
+   corner bands ever call `window_corner_coverage()`; the middle span (the
+   overwhelming majority of pixels on every row, and the *entire* row for
+   any non-corner row) skips corner math entirely.
+2. **Unconditional destination read before `blend()`.** `blend()`'s own fast
+   paths already short-circuit on `srcA == 0xFF` (return `src`, ignoring
+   `dst` completely) and `srcA == 0x00` (return `dst` unchanged) — but the
+   old loop read `this->screen->pixels[...]` before calling `blend()`
+   regardless, and always wrote the result back even when it was a no-op.
+   Every span now reads `srcA` first: `srcA == 0x00` skips the pixel
+   entirely (no dst read, no write — the destination is already correct,
+   since `clearScreen()`/the previous window already put the right value
+   there), and `srcA == 0xFF` writes `src` directly without touching `dst`
+   at all.
+3. Both fixes apply uniformly across the three-span split above, so the
+   corner bands get the same dst-read/write skip as the opaque middle span.
+
+**Evaluated and deliberately not applied:** having `clearScreen(dirty)`
+skip the sub-region that a single opaque window is about to fully overwrite
+anyway. It sounds like a clean win (avoid writing every covered pixel
+twice), but it isn't safe in general: a window's rounded corners are
+transparent past the AA band, and `composite()`'s corner-band spans rely on
+`dst` already holding the *correct* background before blending — skip the
+clear under the window's rect and those corner pixels would blend against
+whatever the *previous* frame left there instead, which is exactly the kind
+of stale-pixel bug this session already hit twice this session in different
+forms (the compounding-darkness shadow bug, the AA-collision artifacts).
+The realistic win (one extra background write per covered pixel, a
+memory-bandwidth cost, not a compute one) wasn't worth reintroducing that
+risk class for a change that's dominated by fixes 1 and 2 above anyway.
+
+## `mods/dev/ramfs/ramfs.cpp` — readdir sequential-access cache
+
+`ramfs_readdir(node, idx, out)` walked `node`'s child linked list from the
+head on every single call, indexing to `idx`. Every real caller (only
+`explorer.cpp`'s `readDirectory()`, see below) accesses a directory with
+`idx = 0, 1, 2, ...` in strictly increasing order, so a full listing of `n`
+entries was `n` calls each walking up to `n` links — O(n²) for one listing,
+and `readDirectory()` used to do two full listings per navigation (see
+below), doubling it.
+
+Fixed with a small cursor cache: three file-scope statics
+(`readdir_cache_node`, `readdir_cache_idx`, `readdir_cache_entry`) remember
+the node and linked-list entry the last call resolved. A call whose `idx`
+is exactly one more than the cached `idx`, on the same node, resumes from
+`readdir_cache_entry->next` instead of re-walking from `children` — O(1)
+amortized per call for the sequential-access pattern every real caller
+uses. Any other pattern (a fresh pass, a different node, a non-sequential
+idx) falls back to the original head-to-tail scan, so correctness doesn't
+depend on callers behaving sequentially, only performance does.
+
+The cache is invalidated (`readdir_cache_node = nullptr`) on both mutations
+of the list it might be pointing into: `ramfs_create_node()` (new entries
+are prepended at the head, which shifts every existing entry's idx by one —
+even a still-valid cached pointer would resolve to the wrong idx) and
+`ramfs_delete_node()` (the cached entry itself, or one downstream of it in
+the list, may be the node being freed — invalidating unconditionally is
+cheap and avoids reasoning about which case applies).
+
+## `mods/core/wingman/apps/explorer/explorer.cpp` — readDirectory() single pass
+
+`readDirectory()` used to count entries with one full `readdir()` loop
+(`idx = 0` up to the first failure), allocate exactly that many slots, then
+fill them with a second, identical loop — visiting every real directory
+entry via `ramfs_readdir()` twice. Replaced with a single pass that starts
+with a small fixed capacity (16 entries) and doubles via `realloc()`
+whenever it fills up, same growth strategy as any dynamic array. Halves the
+number of `readdir()` calls on top of the sequential-access cache fix
+above, and removes the `FIXME` risk of the two loops' entry counts ever
+disagreeing (a mutation between the count pass and the fill pass used to be
+just barely possible in principle; can't happen now that there's only one
+pass).
+
+## `mods/core/wingman/apps/explorer/explorer.cpp` — draw_options() targeted cell redraw
+
+`draw_options()` redraws every visible cell on the current page — icon,
+filename, all of it — every time it's called. That's necessary when the
+directory changes or the page changes, but a plain selection move (arrow
+keys, or clicking a different file already on screen) only changes which
+*two* cells look different: the old selection loses its highlight color,
+the new one gains it.
+
+Factored the per-cell painting logic out of `draw_options()`'s loop body
+into `draw_option_cell(index)`, and added `moveSelection(next)`, which sets
+`currentSelection` and then either calls `draw_option_cell()` twice (old
+index, new index) if both land on the same page, or falls back to a full
+`this->redraw(0b00111000)` if the move crossed a page boundary (every
+visible cell's position/contents changes in that case, so there's nothing
+to save). `onKeyboard()`'s `s`/`w`/`d`/`a` handlers and `onMouseEvent()`'s
+"clicked a different, already-visible file" branch both go through this
+now; `onMouseEvent()`'s "re-clicked the current selection" branch (which
+can open a file or change directory via `fileClick()`) is untouched and
+still does a full redraw when needed, since that path can't assume the
+grid layout stays the same.
+
+## `mods/dev/net/ip.cpp` — ARP-miss fail-fast guard and shrunk retry window
+
+Fixing the "blocking ARP resolution can stall the kernel ~1s" item from
+`docs/TODO.md` surfaced something worse than the TODO text described.
+Traced the real call graph: the RTL8139 RX IRQ handler (`RTL8139_HANDLER()`
+→ `RTL8139_RECEIVE_PACKET()` → `ethernet_handle_packet()` → IP → UDP → a
+listener like `p-kernel.cpp`'s `udpEchoHandler()`) can call back out through
+`UserDatagramProtocol::sendPacket()` → `InternetProtocol::sendPacket()` --
+the very function with the ARP-miss retry loop -- **entirely synchronously,
+still inside the hardware IRQ handler**. Every `IRQn` stub in `idt.asm`
+starts with `cli`, and nothing re-enables `EFLAGS.IF` until the handler's
+final `iret`. `timer_wait()` (`mods/dev/pit/pit.cpp`) waits by spinning on
+`hlt`, which only ever resumes via a delivered interrupt -- but with `IF=0`,
+no interrupt, including the timer IRQ that's supposed to advance
+`timer_ticks`, can fire. So if the ARP-miss loop is ever reached from this
+call chain, it doesn't just stall for up to a second -- it **hangs the
+machine permanently**.
+
+This doesn't trigger today only because `InternetProtocol::handlePacket()`
+opportunistically ARP-learns the sender's MAC before dispatching to UDP
+(`ip.cpp`'s `lookupAdd()` call), so a reply-to-sender (like the UDP echo
+demo) always finds its target already cached and never reaches the retry
+loop. It's a live landmine for any future IRQ-context reply to an address
+that isn't already cached -- not something this fix could leave latent.
+
+Chose a bounded fix over a full async redesign (verified feasible via
+existing scheduler primitives -- `task_block()`/`task_wake()` are already
+proven safe to call from IRQ context by the `stdin_read_line()` precedent
+-- but that would additionally need a new timeout-capable block primitive
+and moving RX-triggered replies off the raw IRQ path entirely; a
+substantially bigger, separate change). The fix:
+
+1. **Fail-fast guard**: before ever calling `timer_wait()`, check
+   `are_interrupts_enabled()` (already defined in `mods/dev/port.cpp`, no
+   new include needed since `ip.cpp` already pulls in `port.cpp`). If
+   interrupts are off, log and `return false` immediately instead of
+   entering the retry loop -- this is exactly the condition where `hlt`
+   could never wake, so failing fast here closes the hang.
+2. **Shrunk retry window** for the normal (interrupts-enabled) path: 5
+   attempts × 200 ticks (~1000ms worst case) → 3 attempts × 100 ticks
+   (~300ms worst case). Ticks are ~1ms each (1000Hz PIT). Easy to retune.
+3. The failure contract is unchanged either way -- still `free(packet)` (now
+   the pool free, see below) and `return false` on give-up, same as before.
+   Confirmed via the only real caller chain (`udpEchoHandler` discards the
+   return value; `udp.cpp` just propagates the `bool`) that nothing depends
+   on this succeeding synchronously.
+
+Boot-tested via a UDP echo round-trip and a 10-packet burst over QEMU's
+socket-backed RTL8139 (`-netdev socket`) -- both exercise this exact
+RX-IRQ-nested send path (see the netbuf.h section below for what else that
+covers) with zero panics/faults and 10/10 replies received.
+
+## `mods/dev/net/netbuf.h` — preallocated packet buffer pools
+
+Fixes the "malloc/free churn per packet" item from `docs/TODO.md`:
+`rtl8139.cpp`'s RX copy-out and TX frame assembly, `ip.cpp`'s per-send
+packet buffer, and `udp.cpp`'s per-send header buffer and per-checksum
+scratch buffer were each a fresh `malloc()`/`free()` pair -- up to 5 per
+outbound packet once ARP's own request buffer (`arp.cpp`) is counted too.
+
+New header-only `mods/dev/net/netbuf.h` (following this codebase's existing
+`static inline`-functions-in-a-header convention, e.g. `shapes.h` -- no new
+translation unit, no `Makefile` changes needed):
+
+- `NETBUF_SLOT_SIZE` (1600) -- one cap shared by every pool, covering the
+  1514-byte standard max Ethernet frame with headroom. Each protocol
+  layer's own bound check (see below) just eats a few bytes of an inner
+  layer's margin for its own header, never more.
+- `netbuf_pool_alloc()`/`netbuf_pool_free()` -- plain functions operating on
+  caller-supplied storage, guarded by `enter_critical()`/`exit_critical()`
+  (already proven nesting-safe from IRQ context elsewhere in this
+  codebase). Returns NULL on an oversized request or pool exhaustion --
+  same failure contract as `malloc()`, so every existing `if (!buf) ...`
+  check at the call sites kept working unchanged.
+- `NETBUF_DECLARE_POOL(name, count)` -- macro expanding to one pool's
+  static storage array + used-flags array + `<name>_alloc()`/`<name>_free()`
+  wrappers, declared at file scope wherever it's needed.
+
+**Why per-file static storage, not one shared global pool**: traced every
+malloc/free pair being replaced and confirmed each one's alloc and its free
+already happen within the same function/file -- no buffer is ever handed
+across a translation unit for the other side to free. So `ip.cpp`,
+`udp.cpp` (two pools -- its own send buffer and `udp_checksum()`'s scratch
+buffer are alive simultaneously), `rtl8139.cpp` (two pools -- RX copy-out
+and TX frame assembly), and `arp.cpp` each declare their own
+`NETBUF_DECLARE_POOL` instance; nothing is shared across translation units,
+so there's no linkage hazard to reason about.
+
+**Why 4 slots per pool**: this kernel's IRQ handlers can't nest (every
+`IRQn` stub `cli`s on entry), but a task-context send can be preempted
+mid-build by an RX IRQ that itself triggers a synchronous nested reply-send
+-- confirmed this is exactly how the shipped UDP-echo demo works. That needs
+at least 2 concurrent slots per pool (one per concurrent call chain); 4
+gives 2x headroom for cheap (4 × 1600 bytes = 6.4KB per pool, 6 pools ≈
+38KB total, trivial next to the 32MB heap).
+
+**Bound checks added at each call site** (all fail fast with a log line
+and an unchanged failure contract, rather than the pool silently returning
+NULL into an unchecked dereference): `ip.cpp` sendPacket() rejects
+`sizeof(ip_packet_t) + len > NETBUF_SLOT_SIZE`; `udp.cpp` sendPacket()
+rejects `total_len > NETBUF_SLOT_SIZE - 16` (the 16-byte margin guarantees
+`udp_checksum()`'s own pseudo-header+padding scratch buffer, computed from
+that same `total_len`, always still fits); `ethernet_send_packet()` rejects
+`sizeof(ethernet_frame) + len > NETBUF_SLOT_SIZE`. `arp.cpp`'s request
+buffer is a fixed `sizeof(arp_packet_t)`, always within the slot, no branch
+needed beyond the pool's own built-in check.
+
+**Two already-documented `rtl8139.cpp` audit findings closed as a direct
+consequence**, not a separate side quest -- both were already tracked in
+this file's "audit: unvalidated lengths and unchecked allocations" section:
+
+- **Finding #2** (NIC-reported RX length trusted without validation):
+  bounding the RX pool's slot size *requires* clamping `packet_length`
+  first -- it's the untrusted raw NIC status-word value used directly as
+  the allocation size. A garbage/oversized length now gets dropped with a
+  log line instead of `memcpy()`'d out of bounds.
+- **Finding #1** (`RTL8139_SEND_PACKET()`'s unbounded stack VLA): that
+  function used to `memcpy()` its caller's data into a local
+  `tx_buffer[len]` VLA before DMA'ing from it, purely to get a stable
+  address to hand the NIC. Now that its only real caller
+  (`ethernet_send_packet()`) always passes a `tx_frame_pool` buffer --
+  already stable, already a valid DMA source address on this identity-mapped
+  kernel, exactly like `rx_buffer` itself already is -- that local copy is
+  redundant. Removed the VLA entirely; `RTL8139_SEND_PACKET()` now DMAs
+  straight from the caller's buffer.
+- Finding #3 (missing `malloc()` NULL-checks) is partially addressed as a
+  byproduct: both of its named sites (`RTL8139_RECEIVE_PACKET()`'s
+  `packet`, `ethernet_send_packet()`'s `frame`) are now NULL-checked as
+  part of switching to the pool, along with `ip.cpp`'s previously-unchecked
+  `packet` and a defensive check added to `arp.cpp`'s `sendPacket()` (which
+  had none before, though its fixed small size makes pool exhaustion the
+  only realistic way to hit it).
+
+Boot-tested over QEMU's socket-backed RTL8139 (`-netdev socket` -- the same
+setup `src/Makefile`'s `run` target uses) with a small standalone Python
+script speaking the same raw-Ethernet-over-UDP-tunnel wire format as
+`experemental/netlab/net.py`'s `build_udp()`/`ip_eth_frame()` helpers (not
+part of that project, just matching its already-verified wire format): a
+single UDP packet to the kernel's port-7 echo listener got its exact
+payload echoed back (`REPLY_FOUND`), and a 10-packet back-to-back burst got
+10/10 replies with zero pool-exhaustion or oversized-packet log lines and
+zero panics/faults in the serial log -- confirming pool slots are correctly
+reused and freed across repeated sends, not just a single one.
+
+## Move Wingman to ring 1
+
+Prerequisite for the eventual goal of letting a third-party ELF create a
+Wingman window: per this project's three-tier ring model, Level 2
+(third-party programs, ring 3) reaches Level 1 ("trusted software" like
+Wingman, ring 1) via call gates, and Level 0 (kernel) only through the
+curated `int 0x80` syscall gate -- so Wingman had to become real ring-1
+software before that gate would mean anything. This was the first ring-1
+code ever exercised in this project (Phase 0 only ever proved ring 3, via a
+pilot task later removed).
+
+### `task_create()` gains a real `ring == 1` branch
+
+`mods/dev/tasking/tasking.cpp` previously branched only on `ring == 3` vs.
+everything else (treated as ring 0) -- passing `ring=1` silently built a
+ring-0 `iret` frame (wrong `CS`/data selectors). Added a third branch
+mirroring the `ring==3` shape (5-value frame, since any real CPL change
+needs it) with the ring-1 selectors already sitting unused in the GDT since
+Phase 0: `CS = 0x18|1 = 0x19`, data/`SS = 0x20|1 = 0x21`. `data_sel`
+selection extended to a 3-way ternary. Ring 1, like ring 3, needs its own
+execution stack distinct from `stack_mem`/`kernel_stack_top` (the `ESP0`
+target on a trap back into ring 0) -- `wingman_spawn_input_worker()` now
+allocates a second static stack locally for this, rather than changing its
+own signature or `p-kernel.cpp`'s call site.
+
+Proven first with a throwaway pilot task (`pilot_ring1_fn`, mirroring the
+Phase-0 ring-3 pilot, since built and removed): read its own `CS` register
+(unprivileged at any CPL) to confirm `cpl==1`, then round-tripped through
+the existing `sys_write` syscall to prove the `ESP0`/`SS0` trap-back
+mechanism works from ring 1 -- boot-tested successfully (`cpl=1`, syscall
+round trip ok, zero faults) before being deleted once its job was done,
+same as the ring-3 pilot.
+
+**Two real bugs found while building the pilot**, both instructive beyond
+just the pilot itself:
+
+1. Calling `task_exit()` directly from ring-1 code `#GP` faults --
+   `task_exit()` calls `sched_lock()`, which does `cli`, gated by IOPL
+   exactly like `IN`/`OUT`. The pilot (and any real ring-1 code) has to
+   call the existing `sys_exit` syscall instead, same as a real ring-3
+   program already does (e.g. `main.asm`).
+2. **The boot task itself is never pushed onto `g_runqueue`.**
+   `scheduler_on_tick()`'s bootstrap branch fires exactly once, on the
+   first real timer tick after scheduling is unlocked, and permanently
+   hands control to the runqueue's first real task -- `kernel_main()`
+   never resumes after that point. This is pre-existing, documented
+   behavior (`p-kernel.cpp`'s own comment on the `sched_lock()`/
+   `sched_unlock()` span already says so), not a bug introduced here, but
+   the pilot's first design (write results to a shared variable, read them
+   back from `kernel_main()` after a `timer_wait()`) silently never ran --
+   no crash, just silent non-execution, which looks a lot like a hang
+   under a naive boot-test until you know to look for it. Fixed by having
+   the pilot self-report via its own `sys_write` call instead of relying
+   on `kernel_main()` running again.
+
+### `sys_wingman_present` -- the VBE page-flip is real port I/O
+
+`redraw_screen()` (`mods/core/wingman/wingman.cpp`) → `vbe_flip()` →
+`BgaWriteRegister()` does `outw` to ports 0x1CE/0x1CF (the Bochs-style
+bank-switch page flip) on every single frame, called from Wingman's own
+task. Under ring 1 this `#GP` faults immediately. Added `sys_wingman_present`
+(syscall index 5) wrapping `redraw_screen()`; `redraw_screen()`/
+`vbe_flip()` themselves stay ordinary ring-0 functions (still called
+directly from `initalizeWindowSystem()`'s boot-time first paint, which
+runs on the boot task before the input-worker task even exists). Every
+Wingman-side call site that used to call `redraw_screen()`/
+`redraw_screen_rect()` directly now goes through a small
+`wingman_present_via_syscall()` wrapper instead --
+`keyboardFunctionWindowManager()`/`mouseFunctionWindowManager()`
+(`wingman.cpp`) and `redraw_cursor()` (`cursor.cpp`, the hover-only path
+that doesn't go through `handleMouseEvent()`'s dirty-rect return).
+
+### Fire-and-forget AC97 syscalls
+
+Explorer's WAV/MP3 playback trigger did extensive raw AC97 port I/O and
+then busy-waited on a raw `asm volatile("hlt")` for playback to finish
+(`hlt` needs CPL0 regardless of IOPL -- a second, independent blocker from
+the port I/O itself). Also found: `MessageBox`'s "Initialize" button
+(`wingman.cpp`'s `initalizeWindowSystem()`) calls `chorus_initalize()`
+directly -- same task, same problem, so the real surface needing a syscall
+was the whole AC97 entry point, not just playback.
+
+Added three syscalls in `mods/dev/syscall/syscall.cpp` (indices 6-8):
+`sys_audio_init` (wraps `chorus_initalize()`), `sys_audio_play_wav`,
+`sys_audio_play_mp3`. Per explicit direction, these are fire-and-forget --
+kick off the operation and return immediately, no blocking. The AC97 IRQ's
+existing buffer-refill mechanism already keeps audio playing in the
+background without the triggering task staying alive, so
+`explorer.cpp`'s `hlt`-poll loop and `AC97IsPlaying()` wait were deleted
+outright, not replaced with a new block/wake primitive.
+
+`sys_audio_play_wav`/`sys_audio_play_mp3` copy the caller's buffer into a
+fresh kernel allocation before calling `read_wav_info`/`read_mp3_info` +
+`play_wav`/`play_mp3` on that copy, rather than keeping a pointer into the
+caller's own buffer -- the AC97 IRQ-driven refill reads from it for the
+entire (now asynchronous) playback duration, well past when the syscall
+returns. This also fixes a real pre-existing bug: the old WAV path in
+`explorer.cpp` called `free(buffer)` immediately after `play_wav()`
+returned, even though `play_wav()` is itself asynchronous -- a genuine
+use-after-free race with the AC97 refill IRQ for the whole song, present
+before any of this ring-1 work. The copy (and the `wav_info_t`/
+`mp3_info_t` structs `read_wav_info`/`read_mp3_info` allocate) is
+deliberately not freed -- same as the pre-existing code, which never freed
+those structs either -- see `docs/TODO.md` for the follow-up (a real
+completion callback instead of a per-play leak).
+
+Every direct `serial_write_string()` call reachable from the ring-1 task
+(≈20 sites across `explorer.cpp`, `widgetdemo.cpp`, `wingman.cpp`'s
+Initialize button) also had to move behind a syscall -- found the hard way,
+via a boot-test `#GP` at the exact `serial_write_string()` call in the
+Initialize button callback that happened to still be there after the
+`chorus_initalize()` call itself was already syscall-wrapped.
+`serial_write_string()` does raw `outb` to the UART, same IOPL restriction
+as everything else. Each affected file gained a small local `wm_log()`
+helper routing through the existing `sys_write` syscall (fd=2/serial)
+instead -- loses the timestamp/color-coded `Type` prefix
+`serial_write_string()` normally adds, acceptable for this debug-only
+logging. `fontman.cpp`'s `printf_serial()` calls were checked and left
+alone -- confirmed boot-time-only (`ttf_font_init()`), never reachable from
+the ring-1 task.
+
+### `sys_wingman_wait_event` -- the input queue's own dequeue+block logic
+
+`wingman_input_worker_fn()`'s main loop called `task_block()` and
+`enter_critical()`/`exit_critical()` directly to wait for and dequeue an
+event from `g_inputQueue` -- both `cli`-based, both `#GP` at ring 1. Moved
+the whole wait-then-dequeue body into a new syscall,
+`sys_wingman_wait_event` (index 9): the syscall handler runs at ring 0
+(that's what a trap is) regardless of the caller's own ring, so
+`task_block()`/`enter_critical()` inside it are exactly as safe as
+`stdin_read_line()`'s already-proven identical block-inside-a-syscall
+pattern. `wingman_input_worker_fn()` now just loops calling this syscall
+and dispatching whatever event it copies back, instead of touching the
+queue or blocking directly.
+
+### The allocator blocker: malloc()/free() also do `cli` directly
+
+Wiring `wingman_spawn_input_worker()` to `ring=1` and boot-testing
+surfaced one more `#GP`, traced to `MessageBox::close()` → `delete this` →
+`free()`. `malloc()`/`free()` (`mods/std/stdlib.cpp`) wrap their whole body
+in `enter_critical()`/`exit_critical()` -- and unlike the VBE flip or AC97
+port I/O, `malloc`/`free`/`new`/`delete` are used pervasively throughout
+Wingman and every app, not a few identifiable call sites, so this couldn't
+be fixed by wrapping individual callers in syscalls. Needed the
+allocator's own locking redesigned.
+
+Two research passes (an exhaustive audit of every `enter_critical()` call
+site and every `irq_install_handler()`-registered handler's call chain,
+plus a scheduler-primitives investigation) found:
+
+- **`malloc`/`free`/`calloc`/`realloc` are pure task-vs-task today** -- all
+  5 installed IRQ handlers (timer, keyboard, mouse, AC97, RTL8139) were
+  traced end-to-end; none call the allocator directly or transitively.
+  (RTL8139's RX/TX path was already fully migrated to `netbuf.h`'s
+  fixed-size pools earlier this session, confirmed complete.)
+- **Same verdict for `mods/std/stdio.cpp` (`file_table[]`), `mods/dev/vfs/
+  vfs.cpp` (`mounts[]`), and `mods/dev/ramfs/ramfs.cpp`** -- also
+  task-vs-task only. This mattered concretely: Explorer calls `fopen`/
+  `fread`/`fclose` directly (not through any syscall) for WAV/MP3/ELF
+  files, so these would have faulted the exact same way once reached from
+  the ring-1 task, even after fixing malloc/free alone.
+- **A plain flag is not a safe replacement.** The *acquisition* itself
+  (read flag, then write flag) is a non-atomic check-then-act sequence -- a
+  task switch landing between the read and the write lets two tasks both
+  enter the critical section. Pairing a flag with `sched_lock()` doesn't
+  help either: `sched_lock()` only stops the *scheduler* from switching
+  tasks on the next tick, it does not disable interrupts (so it's no
+  protection against IRQ-handler reentrancy), and it's itself
+  `cli`-based, so not callable from ring>0 anyway.
+- **What genuinely does need interrupts disabled** (confirmed live
+  producers on both the IRQ and task sides): `task_wake()`, the Wingman
+  input queue, AC97's `sound_buffer_refilling_info` fields, and every
+  `netbuf.h` pool. These were **already handled correctly** by the
+  syscall wrapping above -- ring-1 code never touches any of them
+  directly anymore, only through a syscall trap (ring 0, where `cli` is
+  legal) first. No further change needed there.
+
+**Fix**: `mods/dev/spinlock.h` -- a real hardware-atomic spinlock
+(`__sync_lock_test_and_set`/`__sync_lock_release`, compiling to a
+`lock`-prefixed bus-atomic exchange, no libgcc/runtime dependency even in
+`-ffreestanding`). Needs no `cli` and is legal at any CPL by construction.
+First primitive of its kind in this codebase -- everything before it was
+`cli`-based. Busy-waits on contention; correctness-safe on this
+single-core round-robin scheduler since whoever holds it will always
+eventually be rescheduled and release it (none of these critical sections
+block or run long).
+
+Swapped `enter_critical()`/`exit_critical()` for a dedicated
+`spinlock_acquire()`/`spinlock_release()` pair, **one static lock per
+subsystem** (not one shared global lock -- these protect unrelated data):
+`stdlib.cpp` (`g_malloc_lock`, the free-list), `stdio.cpp`
+(`g_stdio_lock`, `file_table[]`), `vfs.cpp` (`g_vfs_lock`, `mounts[]`),
+`ramfs.cpp` (`g_ramfs_lock`, the node/block/dirent lists). One real
+correctness wrinkle found while doing this: `ramfs_create_node()` called
+`ramfs_finddir()` (its own duplicate-name check) *while already holding
+its own critical section* -- `cli` nests safely (a nested `enter_critical()`
+sees `IF` already 0), but a plain spinlock does not (a task re-acquiring a
+lock it already holds spins forever waiting for itself). Fixed by inlining
+the duplicate-name check directly in `ramfs_create_node()` instead of
+calling the separately-locking `ramfs_finddir()`.
+
+Boot-tested the full ring-1 chain after the fix: boot-time `malloc`/
+`fopen`/RAMFS-copy path unaffected (ring 0, single caller, no contention,
+behaves identically to the old `cli` lock); MessageBox's "Initialize"
+button (exercises `free()` via `delete this`) closes cleanly with no
+fault; Explorer directory navigation (exercises `ramfs_readdir`/
+`ramfs_finddir`/`vfs_find_mount` under the new locks) works correctly from
+the ring-1 task. Zero panics/faults throughout.
+
+**Newly found, explicitly out of scope, not fixed here**: `mods/dev/net/
+arp.cpp`'s `arp_table[]`/`arp_table_size`/`arp_table_curr` have no
+critical section at all, despite being touched from both the RTL8139 RX
+IRQ (`handlePacket()`) and task-context IP sends (`lookup()`/
+`lookupAdd()`) -- a real, pre-existing race, unrelated to this work and
+not touched by Wingman/ring-1 code. Flagged in `docs/TODO.md`.

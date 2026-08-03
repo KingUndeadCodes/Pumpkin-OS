@@ -53,13 +53,34 @@ inline void redraw_screen_rect(Rect rect) {
     redraw_screen();
 };
 
+// Syscall wrapper around redraw_screen() -- see docs/DOCS.md ("mods/core/
+// wingman/wingman.cpp -- sys_wingman_present"). redraw_screen() itself
+// stays a plain ring-0 function (still called directly from
+// initalizeWindowSystem()'s boot-time first paint below, which runs on the
+// boot task at ring 0) -- this is only the trap Wingman's own input-worker
+// task needs once it's ring 1, since vbe_flip() inside redraw_screen() does
+// real port I/O (`outw`), which ring 1's IOPL=0 blocks.
+uint32_t sys_wingman_present(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {
+    redraw_screen();
+    return 0;
+}
+
+// What keyboardFunctionWindowManager()/mouseFunctionWindowManager() call
+// instead of redraw_screen_rect() directly -- always goes through the
+// syscall regardless of the caller's current ring, so this doesn't need to
+// change again once the input-worker task actually moves to ring 1 (and
+// costs nothing extra at ring 0 today beyond one int 0x80 round trip).
+static inline void wingman_present_via_syscall(void) {
+    syscall(5 /* sys_wingman_present */, 0, 0, 0, 0, 0);
+}
+
 static void keyboardFunctionWindowManager(char key, bool shift, bool meta, unsigned char scancode) {
     // Don't also deliver keystrokes to Wingman while a task owns stdin -- see docs/DOCS.md ("stdin_is_reading() / stdin exclusivity").
     if (stdin_is_reading()) return;
     if (wm == nullptr) return;
     Rect dirty;
     if (wm->handleKeyboardEvent(key, shift, meta, scancode, &dirty)) {
-        redraw_screen_rect(dirty);
+        wingman_present_via_syscall();
     }
 };
 
@@ -76,7 +97,7 @@ static void mouseFunctionWindowManager(int x, int y, int dx, int dy, unsigned ch
         // kept moving -- re-read its current position rather than reusing
         // x/y, which are still whatever they were when this event started.
         update_mouse_position(mouse_get_x(), mouse_get_y());
-        redraw_screen_rect(dirty);
+        wingman_present_via_syscall();
     } else {
         // See docs/DOCS.md ("mods/core/wingman/wingman.cpp -- cursor
         // duplication during drag") for why this reads the driver's live
@@ -113,21 +134,46 @@ void queueKeyEventForWingman(char key, bool shift, bool meta, unsigned char scan
     if (g_inputWorkerTask) task_wake(g_inputWorkerTask);
 }
 
+// The syscall handler body -- runs at ring 0 regardless of the caller's own
+// ring (that's what a trap is), so task_block()/enter_critical() here are
+// exactly as safe as they already are for stdin_read_line()'s identical
+// block-inside-a-syscall pattern (see docs/DOCS.md, "stdin_read_line() real
+// blocking"). See docs/DOCS.md ("mods/core/wingman/wingman.cpp --
+// sys_wingman_wait_event") for why the input-worker task's own dequeue loop
+// had to move behind a syscall once that task is ring 1: task_block() and
+// enter_critical() both do `cli` directly, which ring 1's IOPL=0 blocks
+// exactly like IN/OUT. `event_out` is always a local stack variable on the
+// input-worker task's own (trusted) stack, never externally supplied, so
+// this skips the is_user_accessible() validation sys_read/sys_write use for
+// genuinely untrusted ring-3 buffers.
+uint32_t sys_wingman_wait_event(uint32_t event_out, uint32_t, uint32_t, uint32_t, uint32_t) {
+    while (g_inputQueueTail == g_inputQueueHead) task_block();
+    unsigned long flags = enter_critical();
+    WingmanInputEvent e = g_inputQueue[g_inputQueueTail];
+    g_inputQueueTail = (g_inputQueueTail + 1) % WINGMAN_INPUT_QUEUE_SIZE;
+    exit_critical(flags);
+    memcpy((void*)event_out, &e, sizeof(WingmanInputEvent));
+    return 0;
+}
+
 static void wingman_input_worker_fn(void* arg) {
     while (true) {
-        while (g_inputQueueTail == g_inputQueueHead) task_block();
-        unsigned long flags = enter_critical();
-        WingmanInputEvent e = g_inputQueue[g_inputQueueTail];
-        g_inputQueueTail = (g_inputQueueTail + 1) % WINGMAN_INPUT_QUEUE_SIZE;
-        exit_critical(flags);
+        WingmanInputEvent e;
+        syscall(9 /* sys_wingman_wait_event */, (uint32_t)&e, 0, 0, 0, 0);
         if (e.type == WINGMAN_EVENT_MOUSE) mouseFunctionWindowManager(e.x, e.y, e.dx, e.dy, e.buttons);
         else keyboardFunctionWindowManager(e.key, e.shift, e.meta, e.scancode);
     }
 }
 
 void wingman_spawn_input_worker(void* stack_mem) {
+    // Ring 1, like ring 3, needs its own execution stack distinct from
+    // stack_mem/kernel_stack_top (the ESP0 target on a trap back into ring
+    // 0) -- see docs/DOCS.md ("mods/dev/tasking/tasking.cpp --
+    // ring-transition GDT/TSS"). Kept local here rather than changing this
+    // function's own signature/call site in p-kernel.cpp.
+    static uint8_t inputWorkerUserStack[KSTACK_SIZE] __attribute__((aligned(16)));
     sched_lock();
-    g_inputWorkerTask = task_create(wingman_input_worker_fn, nullptr, stack_mem);
+    g_inputWorkerTask = task_create(wingman_input_worker_fn, nullptr, stack_mem, true, 1, inputWorkerUserStack + sizeof(inputWorkerUserStack));
     sched_unlock();
 }
 
@@ -138,8 +184,15 @@ void initalizeWindowSystem(void) {
     MessageBox* messageBox = new MessageBox(wm, DialogBoxInformational, "chorus: not initialized; call initalize() first.", 5);
     messageBox->addButton("Initialize", 0xFF605a59, [](void* userdata) {
         (void)userdata;
-        serial_write_string("Initializing AC97 Audio Codec...\n");
-        chorus_initalize();
+        // Both the log line and the actual init go through syscalls now --
+        // serial_write_string() does raw port I/O (outb) exactly like
+        // chorus_initalize() does, and this button callback runs on the
+        // input-worker task, which is ring 1. See docs/DOCS.md ("mods/dev/
+        // syscall/syscall.cpp -- fire-and-forget audio syscalls", ring-1
+        // logging note).
+        const char msg[] = "Initializing AC97 Audio Codec...\n";
+        syscall(2 /* sys_write */, 2 /* fd: serial */, (uint32_t)msg, strlen(msg), 0, 0);
+        syscall(6 /* sys_audio_init */, 0, 0, 0, 0, 0);
     });
     messageBox->addButton("Ignore", rgb(255, 0, 0));
     new WidgetDemo(wm);

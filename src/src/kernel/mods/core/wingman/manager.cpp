@@ -196,6 +196,10 @@ void WindowManager::clearScreen(Rect dirty) {
 }
 
 // Only clears and re-blends the given rect, not the whole screen -- see docs/DOCS.md ("Rect / dirty-rect compositing").
+//
+// Per-row span splitting and the dst-read/write skip below are documented in
+// docs/DOCS.md ("mods/core/wingman/manager.cpp -- composite() hot-path
+// optimizations").
 void WindowManager::composite(Rect dirty) {
     if (this->screen == NULL) return;
     Rect screenRect = { 0, 0, (int)this->constraints.screenXSizePx, (int)this->constraints.screenYSizePx };
@@ -204,6 +208,7 @@ void WindowManager::composite(Rect dirty) {
     clearScreen(dirty);
     if (this->zOrder == NULL) return;
     const int screenWidth = this->screen->width;
+    color_t* screenPixels = this->screen->pixels;
     for (uint32_t i = 0; i < this->zOrderCount; i++) {
         window_ref_t ref = this->zOrder[i];
         Window* window = this->windows[ref];
@@ -218,17 +223,72 @@ void WindowManager::composite(Rect dirty) {
         draw_title_bar(surface, window->width, window->titleBar, window->title, window == this->focusedWindow);
         const int windowWidth = surface->getWidth();
         const int windowHeight = surface->getHeight();
+        // Clamped once per window instead of once per pixel -- window_corner_coverage()
+        // used to redo this same min() work on every single call.
+        int r = WINGMAN_WINDOW_CORNER_RADIUS;
+        if (r > windowWidth / 2) r = windowWidth / 2;
+        if (r > windowHeight / 2) r = windowHeight / 2;
+        const int leftBandEnd = window->offsetX + r;               // screen x, exclusive end of the left corner band
+        const int rightBandStart = window->offsetX + windowWidth - r; // screen x, inclusive start of the right corner band
+
         for (int screenY = region.y; screenY < region.y + region.h; screenY++) {
             int localY = screenY - window->offsetY;
             int rowBase = screenY * screenWidth;
-            for (int screenX = region.x; screenX < region.x + region.w; screenX++) {
+            int rowStart = region.x;
+            int rowEnd = region.x + region.w;
+            bool cornerRow = (r > 0) && (localY < r || localY >= windowHeight - r);
+            if (!cornerRow) {
+                // Every pixel on this row is full coverage -- skip the corner
+                // AA check entirely rather than calling it once per pixel just
+                // to learn "255" every time.
+                for (int screenX = rowStart; screenX < rowEnd; screenX++) {
+                    int localX = screenX - window->offsetX;
+                    color_t src = surface->getPixel(localX, localY);
+                    uint8_t srcA = COLOR_A(src);
+                    if (srcA == 0x00) continue; // dst already correct -- nothing to blend or write
+                    int idx = rowBase + screenX;
+                    screenPixels[idx] = (srcA == 0xFF) ? src : blend(src, screenPixels[idx]);
+                }
+                continue;
+            }
+            // Corner row: only the left/right bands can have partial coverage --
+            // the stretch between them is still full coverage.
+            int seg1End = leftBandEnd < rowEnd ? leftBandEnd : rowEnd;
+            if (seg1End < rowStart) seg1End = rowStart;
+            for (int screenX = rowStart; screenX < seg1End; screenX++) {
                 int localX = screenX - window->offsetX;
-                uint8_t cornerCoverage = window_corner_coverage(localX, localY, windowWidth, windowHeight, WINGMAN_WINDOW_CORNER_RADIUS);
+                uint8_t cornerCoverage = window_corner_coverage(localX, localY, windowWidth, windowHeight, r);
                 if (cornerCoverage == 0) continue;
                 color_t src = surface->getPixel(localX, localY);
-                color_t dst = this->screen->pixels[rowBase + screenX];
-                color_t blended = blend(src, dst);
-                this->screen->pixels[rowBase + screenX] = (cornerCoverage == 255) ? blended : ttf_blend_over(dst, blended, cornerCoverage);
+                uint8_t srcA = COLOR_A(src);
+                if (srcA == 0x00) continue;
+                int idx = rowBase + screenX;
+                color_t blended = (srcA == 0xFF) ? src : blend(src, screenPixels[idx]);
+                screenPixels[idx] = (cornerCoverage == 255) ? blended : ttf_blend_over(screenPixels[idx], blended, cornerCoverage);
+            }
+            int seg2Start = seg1End;
+            int seg2End = rightBandStart < rowEnd ? rightBandStart : rowEnd;
+            if (seg2End < seg2Start) seg2End = seg2Start;
+            for (int screenX = seg2Start; screenX < seg2End; screenX++) {
+                int localX = screenX - window->offsetX;
+                color_t src = surface->getPixel(localX, localY);
+                uint8_t srcA = COLOR_A(src);
+                if (srcA == 0x00) continue;
+                int idx = rowBase + screenX;
+                screenPixels[idx] = (srcA == 0xFF) ? src : blend(src, screenPixels[idx]);
+            }
+            int seg3Start = seg2End > rightBandStart ? seg2End : rightBandStart;
+            if (seg3Start < rowStart) seg3Start = rowStart;
+            for (int screenX = seg3Start; screenX < rowEnd; screenX++) {
+                int localX = screenX - window->offsetX;
+                uint8_t cornerCoverage = window_corner_coverage(localX, localY, windowWidth, windowHeight, r);
+                if (cornerCoverage == 0) continue;
+                color_t src = surface->getPixel(localX, localY);
+                uint8_t srcA = COLOR_A(src);
+                if (srcA == 0x00) continue;
+                int idx = rowBase + screenX;
+                color_t blended = (srcA == 0xFF) ? src : blend(src, screenPixels[idx]);
+                screenPixels[idx] = (cornerCoverage == 255) ? blended : ttf_blend_over(screenPixels[idx], blended, cornerCoverage);
             }
         }
     }

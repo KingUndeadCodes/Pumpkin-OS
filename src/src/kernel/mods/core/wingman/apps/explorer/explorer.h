@@ -78,10 +78,18 @@ class FileManager : public WingmanApp {
         void draw_border(void);
         void draw_background(void);
         void draw_options(void);
+        // Repaints a single grid cell (icon + filename, correctly highlighted) --
+        // used instead of draw_options() when only the selected index moved
+        // within the same page, so a plain selection change doesn't repaint
+        // every icon and every character on the page.
+        void draw_option_cell(int index);
         // Mirrors this->path (or "/" at root) into the window's title bar.
         void updateTitle(void);
     private:
         bool fileClick(bool* redrawNeeded, uint8_t* redraw_description);
+        // Moves currentSelection to `next` and repaints -- just the two
+        // affected cells if the page didn't change, the whole page otherwise.
+        void moveSelection(int next);
     public:
         bool onKeyboard(char key, bool shift, bool meta, unsigned char scancode) override;
         bool onMouseEvent(int x, int y, int dx, int dy, unsigned char buttons, unsigned char pressedEdge) override;

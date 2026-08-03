@@ -42,7 +42,12 @@ void draw_cursor_into_buffer(color_t* buffer, int bufferWidth, int bufferHeight)
 
 // See docs/DOCS.md ("mods/core/wingman/cursor.cpp -- hardware double
 // buffering") for why this only updates position and delegates to
-// redraw_screen() instead of patching the framebuffer directly.
+// redraw_screen() instead of patching the framebuffer directly. Goes
+// through the sys_wingman_present syscall rather than calling
+// redraw_screen() directly -- see docs/DOCS.md ("mods/core/wingman/
+// wingman.cpp -- sys_wingman_present") -- since this runs on the same
+// input-worker task context that's moving to ring 1, where redraw_screen()'s
+// vbe_flip() (real port I/O) would fault.
 void redraw_cursor(WindowManager *wm, int x, int y) {
     const int screenWidth = wm->screen->getWidth();
     const int screenHeight = wm->screen->getHeight();
@@ -53,5 +58,5 @@ void redraw_cursor(WindowManager *wm, int x, int y) {
     if (x == mouse_x && y == mouse_y) return;
     mouse_x = x;
     mouse_y = y;
-    redraw_screen();
+    syscall(5 /* sys_wingman_present */, 0, 0, 0, 0, 0);
 };

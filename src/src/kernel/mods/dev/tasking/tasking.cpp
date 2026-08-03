@@ -255,16 +255,32 @@ task_t* task_create(void (*entry)(void*), void* arg, void* stack_mem,
     uint32_t* sp = (uint32_t*)t->kernel_stack_top;
 
     // --- iret frame (popped by iret): eip, cs, eflags[, esp, ss] ---
-    // A ring-3 target needs the 5-value form -- iret only pops esp/ss
-    // when the popped CS's RPL differs from the current CPL, so a ring-0
-    // task's 3-value frame (unchanged from before ring support existed)
-    // is still exactly what it needs. See docs/DOCS.md ("mods/dev/tasking/
-    // tasking.cpp -- ring-transition GDT/TSS").
+    // A ring-1 or ring-3 target needs the 5-value form -- iret only pops
+    // esp/ss when the popped CS's RPL differs from the current CPL (always
+    // 0 here, since iret always runs from the scheduler's CPL0 IRQ-return
+    // path), so a ring-0 task's 3-value frame (unchanged from before ring
+    // support existed) is still exactly what it needs. See docs/DOCS.md
+    // ("mods/dev/tasking/tasking.cpp -- ring-transition GDT/TSS").
     if (ring == 3) {
         *(--sp) = 0x33;                             // SS (ring3 data | RPL3)
         *(--sp) = (uint32_t)user_stack_top;          // ESP (ring3 user stack top)
         *(--sp) = 0x00000202;                        // EFLAGS (IF=1, IOPL=00)
         *(--sp) = 0x2B;                              // CS (ring3 code | RPL3)
+        *(--sp) = (uint32_t)task_start_trampoline;    // EIP -> trampoline
+    } else if (ring == 1) {
+        // Same shape as ring 3 -- a real CPL change needs the 5-value
+        // frame -- just the ring-1 selectors (0x18/0x20, DPL=1, from
+        // mods/dev/gdt/gdt.cpp) with RPL=1 encoded in the low bits. Ring 1
+        // has no address-space separation from ring 0 (the documented
+        // "honor system" -- see docs/DOCS.md), but it still needs its own
+        // execution stack distinct from kernel_stack_top/ESP0: ESP0 is
+        // where the CPU starts pushing the trap frame the moment this task
+        // syscalls back into ring 0, so it must not overlap the memory
+        // this task is still using as its own live stack.
+        *(--sp) = 0x21;                             // SS (ring1 data | RPL1)
+        *(--sp) = (uint32_t)user_stack_top;          // ESP (ring1 task's own stack top)
+        *(--sp) = 0x00000202;                        // EFLAGS (IF=1, IOPL=00)
+        *(--sp) = 0x19;                              // CS (ring1 code | RPL1)
         *(--sp) = (uint32_t)task_start_trampoline;    // EIP -> trampoline
     } else {
         *(--sp) = 0x00000202;                  // EFLAGS (IF=1)
@@ -291,7 +307,7 @@ task_t* task_create(void (*entry)(void*), void* arg, void* stack_mem,
     *(--sp) = 0;                           // edi
 
     // --- segment regs (popped: gs, fs, es, ds) ---
-    uint32_t data_sel = (ring == 3) ? 0x33 : 0x10;
+    uint32_t data_sel = (ring == 3) ? 0x33 : (ring == 1) ? 0x21 : 0x10;
     *(--sp) = data_sel;                    // ds
     *(--sp) = data_sel;                    // es
     *(--sp) = data_sel;                    // fs

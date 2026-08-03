@@ -7,6 +7,9 @@
 #include "../kb/kb.h"
 #include "../tasking/tasking.h"
 #include "../paging/paging.h"
+#include "../chorus/chorus.h"
+#include "../chorus/wav.h"
+#include "../chorus/mp3.h"
 
 #define SYSCALL_COUNT (sizeof(syscall_table) / sizeof(syscall_fn))
 #define MAX_SYSCALL_FDS 16
@@ -170,12 +173,77 @@ syscall_t sys_exit(uint32_t code, uint32_t, uint32_t, uint32_t, uint32_t) {
     return 0; // unreachable: task_exit() never returns
 }
 
+// Defined in mods/core/wingman/wingman.cpp -- forward-declared here rather
+// than pulling in wingman.h's full Window/Surface/WindowManager headers
+// into this file, matching the existing layering (dev/ doesn't depend on
+// core/). See docs/DOCS.md ("mods/core/wingman/wingman.cpp --
+// sys_wingman_present").
+extern uint32_t sys_wingman_present(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+extern uint32_t sys_wingman_wait_event(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+
+// Fire-and-forget AC97 entry points -- see docs/DOCS.md ("mods/dev/syscall/
+// syscall.cpp -- fire-and-forget audio syscalls") for why these exist: both
+// chorus_initalize() and play_wav()/play_mp3() are triggered from Wingman UI
+// callbacks (MessageBox's "Initialize" button, Explorer's file-open) running
+// on the same task that's moving to ring 1, and all three do real AC97 port
+// I/O.
+syscall_t sys_audio_init(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {
+    chorus_initalize();
+    return 0;
+}
+
+// Copies the caller's buffer into a fresh kernel allocation rather than
+// keeping a pointer into the caller's own buffer -- the AC97 IRQ-driven
+// refill reads from it for the entire (asynchronous, fire-and-forget)
+// playback duration, well past the point this syscall returns, so the
+// caller's own buffer (e.g. Explorer's local file-read buffer) can be freed
+// immediately after this call regardless of how long playback takes.
+// Deliberately not freed here once ownership transfers to playback --
+// same as the pre-existing code's own wav_info_t/mp3_info_t structs, which
+// were never freed either. This also fixes a real pre-existing bug: the old
+// WAV path (mods/core/wingman/apps/explorer/explorer.cpp) called
+// free(buffer) immediately after play_wav() returned, even though play_wav()
+// itself is asynchronous -- a genuine use-after-free race with the AC97
+// refill IRQ for the entire song. See docs/TODO.md for the follow-up item
+// (wiring a real completion callback so this copy gets freed once playback
+// actually finishes, instead of leaking one buffer per play).
+static syscall_t sys_audio_play(uint32_t buf, uint32_t size, bool isMp3) {
+    if (!syscall_buf_ok(buf, size)) return (uint32_t)-1;
+    if (size == 0) return (uint32_t)-1;
+    uint8_t* copy = (uint8_t*)malloc(size);
+    if (!copy) return (uint32_t)-1;
+    memcpy(copy, (void*)buf, size);
+    if (isMp3) {
+        struct mp3_info_t* info = read_mp3_info(copy, size);
+        if (!info) { free(copy); return (uint32_t)-1; }
+        play_mp3(info, 0);
+    } else {
+        struct wav_info_t* info = read_wav_info(copy, size);
+        if (!info) { free(copy); return (uint32_t)-1; }
+        play_wav(info, 0);
+    }
+    return 0;
+}
+
+syscall_t sys_audio_play_wav(uint32_t buf, uint32_t size, uint32_t, uint32_t, uint32_t) {
+    return sys_audio_play(buf, size, false);
+}
+
+syscall_t sys_audio_play_mp3(uint32_t buf, uint32_t size, uint32_t, uint32_t, uint32_t) {
+    return sys_audio_play(buf, size, true);
+}
+
 const syscall_fn syscall_table[] = {
     sys_open,
     sys_read,
     sys_write,
     sys_exit,
     sys_close,
+    sys_wingman_present,
+    sys_audio_init,
+    sys_audio_play_wav,
+    sys_audio_play_mp3,
+    sys_wingman_wait_event,
 };
 
 /*

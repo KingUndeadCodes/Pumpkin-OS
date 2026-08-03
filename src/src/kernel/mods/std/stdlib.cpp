@@ -1,5 +1,12 @@
 #include "include/stdlib.h"
 #include "../../dev/serial/serial.h"
+#include "../../dev/spinlock.h"
+
+// See docs/DOCS.md ("mods/dev/spinlock.h") -- malloc/free's free-list is
+// confirmed touched only by task context, never an IRQ handler, so a
+// spinlock (not cli/sti) is sufficient and, unlike enter_critical(), also
+// safe to call from ring>0 code.
+static spinlock_t g_malloc_lock = 0;
 
 // Divide Functions
 div_t div(int numerator, int denominator) {
@@ -28,14 +35,14 @@ typedef struct _block_t {
 static block_t *free_list = NULL;
 
 size_t get_kmalloc_free_bytes(void) {
-    unsigned long flags = enter_critical();
+    spinlock_acquire(&g_malloc_lock);
     size_t total_free = 0;
     block_t *block = free_list;
     while (block != NULL) {
         total_free += block->size;
         block = block->next;
     }
-    exit_critical(flags);
+    spinlock_release(&g_malloc_lock);
     return total_free;
 }
 
@@ -57,7 +64,7 @@ block_t *split_block(block_t *block, size_t size) {
 }
 
 void *malloc(size_t size) {
-    unsigned long flags = enter_critical();
+    spinlock_acquire(&g_malloc_lock);
 
     // Find the first free block that is large enough
     block_t *prev_block = NULL;
@@ -69,7 +76,7 @@ void *malloc(size_t size) {
 
     // If no free block is large enough, return NULL
     if (block == NULL) {
-        exit_critical(flags);
+        spinlock_release(&g_malloc_lock);
         return NULL;
     }
 
@@ -85,7 +92,7 @@ void *malloc(size_t size) {
         prev_block->next = block->next;
     }
 
-    exit_critical(flags);
+    spinlock_release(&g_malloc_lock);
     return (void *)((uint8_t *)block + sizeof(block_t));
 }
 
@@ -100,12 +107,12 @@ void free(void *ptr) {
     // (freeing a NULL vertex-list pointer for a glyph with no outline,
     // e.g. space) finally exercised the path.
     if (ptr == NULL) return;
-    unsigned long flags = enter_critical();
+    spinlock_acquire(&g_malloc_lock);
     // Add the block to the free list
     block_t *block = (block_t *)((uint8_t *)ptr - sizeof(block_t));
     block->next = free_list;
     free_list = block;
-    exit_critical(flags);
+    spinlock_release(&g_malloc_lock);
 }
 
 void *calloc(size_t nmemb, size_t size) {

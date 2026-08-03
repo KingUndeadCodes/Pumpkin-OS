@@ -6,8 +6,15 @@
 #include "../../pci/pci.h"
 #include "../../net/arp.h"
 #include "../../net/ip.h"
+#include "../../net/netbuf.h"
 #include "../../port.cpp"
 #include "rtl8139.h"
+
+// See docs/DOCS.md ("mods/dev/net/netbuf.h -- preallocated packet buffer
+// pools") -- replaces the per-packet malloc()/free() on both the receive
+// copy-out and the transmit frame-assembly paths below.
+NETBUF_DECLARE_POOL(rx_pool, 4)
+NETBUF_DECLARE_POOL(tx_frame_pool, 4)
 
 /**
  * RESOURCES:
@@ -103,28 +110,40 @@ void RTL8139_RECEIVE_PACKET() {
     // serial_write_string("\n[RTL8139] Packet Recieved!\n", false, NONE);
     uint16_t * t = (uint16_t*)(NICDevice.rx_buffer + NICDevice.current_packet_ptr);
     // See docs/DOCS.md ("mods/dev/pci/drivers/rtl8139.cpp -- audit: unvalidated
-    // lengths and unchecked allocations", findings 2-3) -- this length comes
-    // straight from DMA'd hardware data with no sanity check, and `packet`
-    // below is never NULL-checked.
+    // lengths and unchecked allocations", finding 2) -- this length comes
+    // straight from DMA'd hardware data with no sanity check. Clamping it
+    // against NETBUF_SLOT_SIZE here (required to safely bound the pool slot
+    // below) closes that finding: a garbage/oversized length now gets
+    // dropped instead of memcpy()'d out-of-bounds.
     uint16_t packet_length = *(t + 1);
     t = t + 2;
-    void* packet = malloc(packet_length);
-    memcpy(packet, t, packet_length);
-    ethernet_handle_packet(packet, packet_length);
+    if (packet_length > NETBUF_SLOT_SIZE) {
+        serial_write_string("[RTL8139] Oversized/garbage packet length; dropping.\n", false, FAIL);
+    } else {
+        void* packet = rx_pool_alloc(packet_length);
+        if (packet == NULL) {
+            serial_write_string("[RTL8139] RX buffer pool exhausted; dropping packet.\n", false, FAIL);
+        } else {
+            memcpy(packet, t, packet_length);
+            ethernet_handle_packet(packet, packet_length);
+            rx_pool_free(packet);
+        }
+    }
     NICDevice.current_packet_ptr = (NICDevice.current_packet_ptr + packet_length + 4 + 3) & RX_READ_POINTER_MASK;
     if(NICDevice.current_packet_ptr > RX_BUFFER_SIZE) NICDevice.current_packet_ptr -= RX_BUFFER_SIZE;
     outw(NICDevice.ioaddr + 0x38, NICDevice.current_packet_ptr - 0x10);
-    free(packet);
     return;
 }
 
 void RTL8139_SEND_PACKET(void* data, uint32_t len) {
-    // See docs/DOCS.md ("mods/dev/pci/drivers/rtl8139.cpp -- audit: unvalidated
-    // lengths and unchecked allocations", finding 1) -- `len` is caller-controlled
-    // and unbounded here, so this VLA can blow a task's whole kernel stack.
-    unsigned char tx_buffer[len];
-    memcpy(tx_buffer, data, len);
-    outl(NICDevice.ioaddr + TSAD_array[NICDevice.tx_current], (uint32_t)tx_buffer);
+    // Used to copy into a `tx_buffer[len]` VLA here first -- see docs/DOCS.md
+    // ("mods/dev/pci/drivers/rtl8139.cpp -- audit: unvalidated lengths and
+    // unchecked allocations", finding 1) for why that was a stack-smash risk
+    // (len was caller-controlled and unbounded). Now that the only real
+    // caller (ethernet_send_packet(), below) always passes a stable
+    // tx_frame_pool buffer rather than a transient one, DMA can read
+    // straight from `data` -- no local copy needed.
+    outl(NICDevice.ioaddr + TSAD_array[NICDevice.tx_current], (uint32_t)data);
     uint32_t status = 0;
     status |= len & 0x1FFFF;
     status |= 0 << 13;
@@ -219,8 +238,18 @@ void RTL8139_INIT(uint8_t bus, uint8_t device, uint8_t function) {
 int ethernet_send_packet(uint8_t* dst_mac_addr, uint8_t * data, int len, uint16_t protocol) {
     // printf("%d", len);
     // See docs/DOCS.md ("mods/dev/pci/drivers/rtl8139.cpp -- audit: unvalidated
-    // lengths and unchecked allocations", finding 3) -- `frame` is never NULL-checked.
-    struct ethernet_frame* frame = (struct ethernet_frame*)malloc(sizeof(struct ethernet_frame) + len);
+    // lengths and unchecked allocations", finding 3) -- `frame` used to never
+    // be NULL-checked; now bounded and checked as part of the tx_frame_pool
+    // switch below.
+    if (len < 0 || sizeof(struct ethernet_frame) + (size_t)len > NETBUF_SLOT_SIZE) {
+        serial_write_string("[RTL8139] Frame too large for pool buffer; dropping.\n", false, FAIL);
+        return -1;
+    }
+    struct ethernet_frame* frame = (struct ethernet_frame*)tx_frame_pool_alloc(sizeof(struct ethernet_frame) + len);
+    if (frame == NULL) {
+        serial_write_string("[RTL8139] TX frame buffer pool exhausted; dropping packet.\n", false, FAIL);
+        return -1;
+    }
     void* frame_data = (void*)frame + sizeof(struct ethernet_frame);
     // Get source mac address from network card driver
     // Fill in source and destination mac address
@@ -232,7 +261,7 @@ int ethernet_send_packet(uint8_t* dst_mac_addr, uint8_t * data, int len, uint16_
     frame->type = htons(protocol);
     // Send packet
     RTL8139_SEND_PACKET(frame, sizeof(struct ethernet_frame) + len);
-    free(frame);
+    tx_frame_pool_free(frame);
     return len;
 }
 

@@ -1,6 +1,13 @@
 #include "vfs.h"
+#include "../spinlock.h"
 #include <string.h>
 #include <stdlib.h>
+
+// See docs/DOCS.md ("mods/dev/spinlock.h") -- mounts[]/mount_count are
+// confirmed touched only by task context, never an IRQ handler, so a
+// spinlock (not cli/sti) is sufficient and, unlike enter_critical(), also
+// safe to call from ring>0 code.
+static spinlock_t g_vfs_lock = 0;
 
 #define VFS_MAX_MOUNTS 8
 #define VFS_MAX_PATH   256   // path buffers should be bigger than a single name
@@ -98,10 +105,10 @@ int vfs_mount(const char* path_in, vfs_node_t* root) {
 
     // See docs/DOCS.md ("mods/dev/vfs/vfs.cpp" section) for why the limit/
     // double-mount checks are redone here, atomically with the write.
-    unsigned long flags = enter_critical();
+    spinlock_acquire(&g_vfs_lock);
     if (mount_count >= VFS_MAX_MOUNTS || dir->mountpoint) {
         int rc = dir->mountpoint ? -6 : -2;
-        exit_critical(flags);
+        spinlock_release(&g_vfs_lock);
         return rc;
     }
 
@@ -112,7 +119,7 @@ int vfs_mount(const char* path_in, vfs_node_t* root) {
     mounts[mount_count].mount_path[sizeof(mounts[mount_count].mount_path) - 1] = 0;
     mounts[mount_count].root = root;
     mount_count++;
-    exit_critical(flags);
+    spinlock_release(&g_vfs_lock);
 
     return 0;
 }
@@ -139,7 +146,7 @@ static vfs_node_t* vfs_find_mount(const char* path_in, const char** rel_path_out
     *rel_path_out = (path[0] == '/') ? path + 1 : path;
 
     // Find the longest mount_path that matches as a full component prefix
-    unsigned long flags = enter_critical();
+    spinlock_acquire(&g_vfs_lock);
     for (size_t i = 0; i < mount_count; ++i) {
         if (mounts[i].mount_path[0] == 0 || !mounts[i].root) continue;
 
@@ -153,7 +160,7 @@ static vfs_node_t* vfs_find_mount(const char* path_in, const char** rel_path_out
             }
         }
     }
-    exit_critical(flags);
+    spinlock_release(&g_vfs_lock);
 
     return best;
 }
