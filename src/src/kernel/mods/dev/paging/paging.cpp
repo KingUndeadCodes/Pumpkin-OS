@@ -105,7 +105,13 @@ uint32_t* get_or_create_page_table(size_t pd_index, uint32_t flags) {
 }
 
 void map_physical_memory(uintptr_t phys_addr, uintptr_t virt_addr, size_t size, uint32_t flags) {
-    size_t pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
+    // Page count must account for virt_addr's own offset into its first
+    // page -- ceil(size / PAGE_SIZE) alone under-covers a misaligned
+    // virt_addr by one page whenever the tail end spills past what that
+    // count reaches. See docs/DOCS.md ("mods/dev/paging/paging.cpp --
+    // map_physical_memory() misaligned-base page count").
+    size_t offset = virt_addr & (PAGE_SIZE - 1);
+    size_t pages = (offset + size + PAGE_SIZE - 1) / PAGE_SIZE;
 
     for (size_t i = 0; i < pages; i++) {
         uintptr_t va = virt_addr + i * PAGE_SIZE;

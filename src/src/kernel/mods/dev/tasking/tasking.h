@@ -20,6 +20,8 @@ typedef struct task {
     void* stack_base;         // malloc'd stack to free on reap; NULL for statically-allocated stacks (never freed)
     uint8_t  ring;             // target CPL: 0 for most tasks, 1 for ring-1 ("trusted software"), 3 for a ring-3 task
     uint32_t kernel_stack_top; // written into TSS.ESP0 whenever this task is current
+    uint32_t ring1_stack_top;  // ring-3 tasks only: written into TSS.ESP1 whenever this task is current -- see
+                                // docs/DOCS.md ("mods/dev/gdt/gdt.cpp -- Level 2 -> Level 1 call gate")
 } task_t;
 
 // exported scheduler state

@@ -4997,3 +4997,173 @@ critical section at all, despite being touched from both the RTL8139 RX
 IRQ (`handlePacket()`) and task-context IP sends (`lookup()`/
 `lookupAdd()`) -- a real, pre-existing race, unrelated to this work and
 not touched by Wingman/ring-1 code. Flagged in `docs/TODO.md`.
+
+## `mods/dev/gdt/gdt.cpp` -- Level 2 -> Level 1 call gate
+
+The three-tier ring model (see the "Ring-based privilege model" and "Move
+Wingman to ring 1" entries above) always specified that Level 2 (ring 3)
+code reaches Level 1 (ring 1, e.g. Wingman) via a real x86 **call gate**,
+never a Level-0 syscall bolted directly onto Wingman. Everything up to now
+built the ring-1 *side* of that: Wingman runs at CPL=1, but nothing could
+actually reach it from ring 3 -- no call-gate descriptor existed anywhere
+in the tree, and `TSS.esp1/ss1` (declared since Phase 0) were never
+populated. This entry is that other half: a generic call gate, dispatched
+by operation number exactly like `int 0x80`'s `syscall_table[]`, so future
+Level-1 operations (window create/blit/poll/close) are new `level1_table[]`
+entries, not new GDT slots.
+
+**GDT call-gate descriptor** (`gdt.cpp`): a call gate is an 8-byte GDT
+entry, same size as a segment descriptor but a different field split --
+`offset_low:16, selector:16, param_count:8, access:8, offset_high:16`.
+`GDT[]` grew from 8 to 9 entries; index 8 (selector `0x40`) is
+`GDTSetCallGate(8, 0x18 /*ring1 code*/, (uint32_t)level1_gate_entry, 3
+/*DPL*/, 0 /*param_count*/)`. `param_count` is the number of dwords the
+CPU copies from the caller's stack onto the callee's during a
+privilege-elevating call -- 0 here since, like syscalls, arguments go in
+registers, not on the stack. Access byte `0xEC` = `P=1 | DPL=3<<5 | S=0 |
+type=0xC` (32-bit call gate).
+
+**TSS `ESP1`/`SS1`** (`gdt.cpp`, `tasking.cpp`): a privilege-elevating far
+CALL through a gate loads `ESP:SS` from the TSS's `ESPn:SSn` for the
+*target* ring (n=1 here) -- exactly like `ESP0:SS0` for ring>0->ring0
+interrupts, which `GDTSetKernelStack()` already refreshes every context
+switch. Added the equivalent `GDTSetRing1Stack(esp1)`, `g_tss.ss1 = 0x21`
+fixed in `TSSInstall()`, and a new per-task `ring1_stack_top` field
+(`task_t`) -- ring-3 tasks get a 4KB `malloc()`'d stack for it in
+`task_create()` (only ever holds the trampoline + `level1_dispatch()`'s C
+frame, not general app code); ring-0/1 tasks leave it unused. Refreshed
+at both `GDTSetKernelStack()` call sites in `tasking.cpp`, guarded by
+`ring == 3`.
+
+**Trampoline** (`mods/dev/callgate/callgate.asm`, new file, `%include`d
+into `Kernel-Entry.asm` next to `syscall.asm` -- neither is a normal
+Makefile build/link unit, both are pulled into `Kernel-Entry.o` via nasm
+`%include`): `level1_gate_entry` mirrors `syscall_handler`'s structure and
+its register-reuse trick exactly -- push `ebp,edi,esi,edx,ecx,ebx,eax`,
+`call level1_dispatch`, `add esp,4`, pop back everything except `eax`
+(left holding the C call's return value), `retf` (no operand -- correct
+since `param_count=0`, nothing extra for the CPU to skip when it restores
+the caller's `SS:ESP` on the privilege-lowering return). No `ds/es/fs/gs`
+reload needed, same reasoning as the `int 0x80` path: everything is flat
+0-4GB, so CPL=1 reading ring-3-DPL data segments is already a legal
+access without reloading them.
+
+**Dispatch** (`mods/dev/callgate/callgate.cpp`, new file): `level1_dispatch(op,
+a,b,c,d)` bounds-checks `op` against `level1_table[]` (mirrors
+`syscall_table[]`/`syscall_dispatch()`'s out-of-range logging). One entry
+for now: `level1_ping` (op 0), a mechanism-proof pilot that reads its own
+`CS` to confirm it actually landed at CPL=1 and returns a sentinel
+(`0xCA11DA7E`). Real Level-1 operations (window create/blit/poll/close)
+are follow-up entries here, not part of this work. Runs at CPL=1, so
+logging goes through `sys_write` (`cg_log()`), same reasoning as
+Wingman's `wm_log()` helpers -- raw serial writes are illegal above CPL 0.
+
+**Caller side** (`mods/dev/port.cpp`): `level1_call(op,a,b,c,d)`, an
+inline-asm `lcall $0x43, $0` (selector `0x40 | RPL3`), same
+register-constraint shape as `syscall()`'s `int $0x80` just above it.
+
+**A real, pre-existing bug this surfaced**: `mark_region_user()`
+(`mods/dev/paging/paging.cpp`), written back in Phase 0/1 for exactly this
+purpose, had never actually been called by anything before this work's
+pilot task needed it -- x86 paging only distinguishes CPL3 ("user") from
+CPL0-2 ("supervisor"), so ring-1 Wingman has been fine on the plain kernel
+mapping the whole time, but a genuine CPL=3 task needs `PAGE_USER` set on
+every page it executes from or touches. Wiring it up (temporarily, for the
+pilot -- see below) hit a second, real bug: `map_physical_memory()`
+computed page count as `ceil(size / PAGE_SIZE)`, ignoring `virt_addr`'s own
+offset into its first page. For a page-aligned caller this is correct, but
+for `mark_region_user()`'s pilot-stack call (`callgatePilotUserStack`,
+*not* page-aligned -- it's a `static` array, not something page-allocated)
+this under-counted by exactly one page whenever the unaligned tail spilled
+past what the miscounted total covered -- and the very first bytes an
+about-to-run task touches (`task_start_trampoline`'s `push ecx`) are right
+at the *top* of its stack, i.e. exactly the spot most likely to land in
+that missing last page. Manifested as a `#PF` (`protection violation,
+write, user`) at `task_start_trampoline`'s very first instruction. Fixed
+by computing `pages` from `(virt_addr & (PAGE_SIZE-1)) + size`, not `size`
+alone -- correct for both aligned and unaligned callers, verified no
+existing caller (`allocator.cpp`, `vbe.cpp`, `paging.cpp`'s own recursive
+page-table-allocation call) relies on the old undercount, since all three
+already pass page-aligned addresses.
+
+**Pilot verification** (temporary, since removed from `p-kernel.cpp`): a
+throwaway ring-3 task calling `level1_call(0,0,0,0,0)`, self-reporting via
+`sys_write`, exiting via the `sys_exit` syscall (not `task_exit()`
+directly -- same fix the ring-1 pilot needed, since `task_exit()` calls
+`sched_lock()` -> `cli`, illegal above CPL 0). Needed `mark_region_user()`
+on both the kernel image (`0x400000` to the linker's `endkernel` symbol --
+the pilot's own code lives in the kernel binary, not a separately-loaded
+ELF) and its own stack. Boot-verified end-to-end: pilot launches, far call
+gate transitions to CPL=1 (`level1_ping` reads its own `CS` and confirms
+it), correct sentinel comes back, pilot exits cleanly, zero faults. Full
+Wingman interaction (desktop render, MessageBox, Explorer, Widget Demo)
+re-verified with zero regression, since this touches the same shared
+GDT/TSS/scheduler code paths ring-1 Wingman runs on. A real Level-2 ELF
+task would need its own `mark_region_user()` call at load time (over its
+own loaded pages, not the whole kernel image) -- not built here, since no
+Level-2 program exists yet to load.
+
+## `mods/std/string.cpp` -- itoa()/utoa()/sprintf()
+
+The call gate pilot above (`level1_ping`'s sentinel, logged via
+`sprintf(out, "...got 0x%X back...", ret)`) printed an empty value where
+the hex digits should have been. Root cause turned out to be two stacked
+bugs, both pre-existing and unrelated to the call-gate work itself:
+
+1. **`itoa()` never handled negative numbers.** `for(; val && i; --i, val
+   /= base) buf[i] = "0123456789abcdef"[val % base];` -- in C, `%` on a
+   negative `int` produces a negative remainder (truncating division), so
+   `"0123456789abcdef"[negative]` is undefined behavior: it reads whatever
+   bytes happen to sit before that string literal in `.rodata`, not a
+   digit. `0xCA11DA7E` (`3390167678` unsigned) implicitly narrows to a
+   negative `int` when passed through `itoa(int, int)`, so this fired
+   immediately.
+2. **`sprintf()`'s `%x`/`%X`/`%u`/`%o` cases ignored the requested base**
+   -- all four called `itoa(val, 10)`, hardcoded, so even a correctly
+   signed-aware `itoa()` would have printed the value in decimal instead
+   of the requested base.
+
+Fixed both together rather than patching around them, since the user
+asked for `sprintf()` to properly meet the standard rather than just
+silencing this one call site. Split into two functions built on a shared
+`static format_uint(unsigned int val, int base, bool uppercase)` (using a
+`static char g_itoa_buf[34]` -- 1 byte reserved for `itoa()`'s `-` sign,
+32 for the worst case of a 32-bit value in base 2, 1 for the null
+terminator):
+
+- `itoa(int val, int base)` -- base 10 is genuinely signed (negates via
+  unsigned arithmetic, `(unsigned int)(-(val + 1)) + 1`, specifically to
+  dodge `-INT_MIN` overflowing `int`); any other base reinterprets the
+  same bit pattern as unsigned, matching this codebase's existing
+  convention (e.g. `serial.cpp` already did `itoa(pointer_value, 16)`
+  expecting unsigned hex, not two's-complement-negative hex).
+- `utoa(unsigned int val, int base)` -- new, always unsigned regardless of
+  base. `sprintf()`'s `%u`/`%o`/`%x`/`%X` now call this instead of
+  `itoa()`, and actually pass the base the format specifier asked for
+  (`10`/`8`/`16`/`16`). `%X` uppercases the hex digits `utoa()` returns in
+  place, rather than adding a second uppercase digit table plumbed all the
+  way through `format_uint()`'s callers.
+
+`sprintf()` itself also grew the two flags and the field-width support
+that "properly complete... standard sprintf" implies: `-` (left-justify),
+`0` (zero-pad, only meaningful when not left-justified, matching real
+printf), and a numeric width. Zero-padding a negative number keeps the
+sign before the padding (`sprintf_write()`'s explicit `text[0] == '-'`
+check) rather than after it, e.g. `%05d` of `-42` is `-0042`, not
+`0-042`. Deliberately did not add precision (`.N`), length modifiers
+(`l`/`ll`/`h`), or float conversions (`%f`/`%e`/`%g`) -- an audit of every
+`sprintf()` call site in this codebase found only `%d` and `%s` in actual
+use (`fibbanoci`, free-heap-bytes logging, `%d.%d.%d.%d` IP formatting,
+Explorer's `"Page %d/%d"`, WidgetDemo's slider value), nothing 64-bit,
+and no float-formatting infrastructure exists in this freestanding kernel
+to back `%f` with anyway -- scope matched to what a freestanding kernel's
+`sprintf()` genuinely needs, not a full libc reimplementation.
+
+Boot-verified via a throwaway unit test (`test_sprintf()`, since removed
+from `p-kernel.cpp`): 11 cases covering `%d` (zero/positive/negative),
+`%u` of `-1` (confirms the unsigned-wraparound reads `4294967295`, not a
+negative string), `%o`, `%x`/`%X` case, zero-pad with and without a sign,
+left-justify, and a mixed `%c%s%%` format string -- all passed. Also
+re-confirmed the real `%d`/`%d.%d.%d.%d` call sites already in the
+codebase still render correctly (Explorer's "Page 1/1" screenshot-verified
+unchanged) -- zero regression.

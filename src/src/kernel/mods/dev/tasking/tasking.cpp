@@ -252,6 +252,18 @@ task_t* task_create(void (*entry)(void*), void* arg, void* stack_mem,
     t->ring = ring;
     t->kernel_stack_top = (uint32_t)((uint8_t*)stack_mem + KSTACK_SIZE);
 
+    // Ring-3 tasks get their own small ESP1 target -- see docs/DOCS.md
+    // ("mods/dev/gdt/gdt.cpp -- Level 2 -> Level 1 call gate"). Only holds
+    // the call-gate trampoline + level1_dispatch()'s C frame, not general
+    // app code, so 4KB is plenty. Ring 0/1 tasks never take this gate, so
+    // they leave it zero/unused.
+    t->ring1_stack_top = 0;
+    if (ring == 3) {
+        const size_t RING1_STACK_SIZE = 4096;
+        void* ring1_stack = malloc(RING1_STACK_SIZE);
+        if (ring1_stack) t->ring1_stack_top = (uint32_t)((uint8_t*)ring1_stack + RING1_STACK_SIZE);
+    }
+
     uint32_t* sp = (uint32_t*)t->kernel_stack_top;
 
     // --- iret frame (popped by iret): eip, cs, eflags[, esp, ss] ---
@@ -336,6 +348,7 @@ uint32_t* scheduler_on_tick(uint32_t* current_esp) {
         g_current = first;
         g_current->state = TASK_RUNNING;
         GDTSetKernelStack(g_current->kernel_stack_top);
+        if (g_current->ring == 3) GDTSetRing1Stack(g_current->ring1_stack_top);
         return g_current->saved_esp;
     }
 
@@ -361,6 +374,7 @@ uint32_t* scheduler_on_tick(uint32_t* current_esp) {
     // task running; a no-op for ring-0 tasks (ESP0 is only consulted by
     // the CPU on a CPL-crossing trap).
     GDTSetKernelStack(g_current->kernel_stack_top);
+    if (g_current->ring == 3) GDTSetRing1Stack(g_current->ring1_stack_top);
 
     return g_current->saved_esp;
 }

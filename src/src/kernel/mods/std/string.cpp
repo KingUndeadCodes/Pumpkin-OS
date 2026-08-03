@@ -1,49 +1,125 @@
 #include "include/string.h"
 
+static void sprintf_pad(char** buf_ptr, int count, char pad_char) {
+    for (int i = 0; i < count; ++i) *(*buf_ptr)++ = pad_char;
+}
+
+// Emits `text` right-padded/left-padded to `width`. zero_pad only applies
+// when not left-justified (matches real printf -- '0' is meaningless with
+// '-'), and a leading '-' (from itoa()'s signed output) stays before any
+// zero-padding rather than after it, e.g. "%05d" of -42 -> "-0042".
+static void sprintf_write(char** buf_ptr, const char* text, int width, bool left_justify, bool zero_pad) {
+    int len = (int)strlen(text);
+    int pad = width - len;
+    if (pad < 0) pad = 0;
+
+    if (!left_justify) {
+        if (zero_pad && text[0] == '-') {
+            *(*buf_ptr)++ = '-';
+            ++text;
+            --len;
+            sprintf_pad(buf_ptr, pad, '0');
+        } else {
+            sprintf_pad(buf_ptr, pad, zero_pad ? '0' : ' ');
+        }
+    }
+    for (int i = 0; i < len; ++i) *(*buf_ptr)++ = text[i];
+    if (left_justify) sprintf_pad(buf_ptr, pad, ' ');
+}
+
+// Supports the standard integer/string conversions (d, i, u, o, x, X, c,
+// s, p, %), the '-' (left-justify) and '0' (zero-pad) flags, and a
+// numeric field width -- covers what every call site in this codebase
+// (and any reasonable future one) actually needs. Deliberately does not
+// support precision (.N), length modifiers (l/ll/h), or float conversions
+// (%f/%e/%g) -- nothing here is 64-bit or float, and this is a
+// freestanding kernel with no float-formatting infrastructure to speak of.
 int sprintf(char* buffer, const char* format, ...) {
     va_list list;
     va_start(list, format);
     char* buf_ptr = buffer;
 
     for (int i = 0; format[i]; ++i) {
-        if (format[i] == '%') {
-            switch ((char)format[++i]) {
-                case 'c': {
-                    *buf_ptr++ = (char)va_arg(list, int);
-                    break;
-                }
-                case 's': {
-                    const char* str = va_arg(list, char*);
-                    while (*str) {
-                        *buf_ptr++ = *str++;
-                    }
-                    break;
-                }
-                case 'd':
-                case 'i': {
-                    char* temp = itoa(va_arg(list, int), 10);
-                    for (char* t = temp; *t; ++t) {
-                        *buf_ptr++ = *t;
-                    }
-                    break;
-                }
-                case 'u':
-                case 'o':
-                case 'x':
-                case 'X': {
-                    char* temp = itoa(va_arg(list, unsigned int), 10);
-                    for (char* t = temp; *t; ++t) {
-                        *buf_ptr++ = *t;
-                    }
-                    break;
-                }
-                default: {
-                    *buf_ptr++ = format[i];
-                    break;
-                }
-            }
-        } else {
+        if (format[i] != '%') {
             *buf_ptr++ = format[i];
+            continue;
+        }
+        ++i;
+
+        bool left_justify = false;
+        bool zero_pad = false;
+        for (;;) {
+            if (format[i] == '-') { left_justify = true; ++i; }
+            else if (format[i] == '0') { zero_pad = true; ++i; }
+            else break;
+        }
+
+        int width = 0;
+        while (format[i] >= '0' && format[i] <= '9') {
+            width = width * 10 + (format[i] - '0');
+            ++i;
+        }
+
+        if (format[i] == '\0') {
+            // Trailing lone '%' -- emit it literally and stop rather than
+            // reading past the format string's terminator.
+            *buf_ptr++ = '%';
+            break;
+        }
+
+        switch (format[i]) {
+            case 'c': {
+                char c[2] = { (char)va_arg(list, int), '\0' };
+                sprintf_write(&buf_ptr, c, width, left_justify, false);
+                break;
+            }
+            case 's': {
+                const char* str = va_arg(list, char*);
+                sprintf_write(&buf_ptr, str, width, left_justify, false);
+                break;
+            }
+            case 'd':
+            case 'i': {
+                sprintf_write(&buf_ptr, itoa(va_arg(list, int), 10), width, left_justify, zero_pad);
+                break;
+            }
+            case 'u': {
+                sprintf_write(&buf_ptr, utoa(va_arg(list, unsigned int), 10), width, left_justify, zero_pad);
+                break;
+            }
+            case 'o': {
+                sprintf_write(&buf_ptr, utoa(va_arg(list, unsigned int), 8), width, left_justify, zero_pad);
+                break;
+            }
+            case 'x':
+            case 'X': {
+                char* hex = utoa(va_arg(list, unsigned int), 16);
+                if (format[i] == 'X') {
+                    for (char* h = hex; *h; ++h) if (*h >= 'a' && *h <= 'f') *h -= 32;
+                }
+                sprintf_write(&buf_ptr, hex, width, left_justify, zero_pad);
+                break;
+            }
+            case 'p': {
+                char* hex = utoa((unsigned int)(uintptr_t)va_arg(list, void*), 16);
+                char pbuf[12] = { '0', 'x' };
+                int k = 0;
+                while (hex[k] && k < 8) { pbuf[2 + k] = hex[k]; ++k; }
+                pbuf[2 + k] = '\0';
+                sprintf_write(&buf_ptr, pbuf, width, left_justify, false);
+                break;
+            }
+            case '%': {
+                *buf_ptr++ = '%';
+                break;
+            }
+            default: {
+                // Unrecognized conversion -- emit both characters literally
+                // rather than silently swallowing the '%'.
+                *buf_ptr++ = '%';
+                *buf_ptr++ = format[i];
+                break;
+            }
         }
     }
 
@@ -97,12 +173,47 @@ char* strtok(char *str, const char *delim) {
     return startToken;
 }
 
-char* itoa(int val, int base){
-	if (val == 0 && base == 10) return "0";
-	static char buf[32] = {0};
-   	int i = 30;
-   	for(; val && i ; --i, val /= base) buf[i] = "0123456789abcdef"[val % base];
-   	return &buf[i+1];
+// Shared scratch buffer for itoa()/utoa() -- one slot at index 0 reserved
+// for itoa()'s '-' sign, indices 1..32 hold up to 32 base-2 digits (the
+// worst case for a 32-bit value), index 33 is the null terminator. See
+// docs/DOCS.md ("mods/std/string.cpp -- itoa()/utoa()/sprintf()").
+static char g_itoa_buf[34];
+
+static char* format_uint(unsigned int val, int base, bool uppercase) {
+	static const char digits_lower[] = "0123456789abcdef";
+	static const char digits_upper[] = "0123456789ABCDEF";
+	const char* digits = uppercase ? digits_upper : digits_lower;
+	int i = 33;
+	g_itoa_buf[i] = '\0';
+	if (val == 0) {
+		g_itoa_buf[--i] = '0';
+	} else {
+		while (val && i > 0) {
+			g_itoa_buf[--i] = digits[val % base];
+			val /= base;
+		}
+	}
+	return &g_itoa_buf[i];
+}
+
+// Always treats val as an unsigned magnitude, regardless of base -- the
+// companion to itoa() below for genuinely unsigned formatting (%u/%o/%x).
+char* utoa(unsigned int val, int base) {
+	return format_uint(val, base, false);
+}
+
+// Non-decimal bases reinterpret val's bit pattern as unsigned (matches
+// existing call sites like itoa(pointer_value, 16), and the common itoa()
+// convention); base 10 is signed. Negation goes through unsigned
+// arithmetic to dodge INT_MIN overflow (-INT_MIN doesn't fit in int).
+char* itoa(int val, int base) {
+	if (base != 10) return format_uint((unsigned int)val, base, false);
+	if (val >= 0) return format_uint((unsigned int)val, 10, false);
+	unsigned int mag = (unsigned int)(-(val + 1)) + 1;
+	char* digits = format_uint(mag, 10, false);
+	char* out = digits - 1; // g_itoa_buf always has room to grow left by one
+	*out = '-';
+	return out;
 }
 
 int atoi(char *s) {

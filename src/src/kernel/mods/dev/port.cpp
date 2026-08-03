@@ -67,6 +67,23 @@ static inline uint32_t syscall(uint32_t number, uint32_t arg1, uint32_t arg2, ui
     return ret;
 }
 
+// See docs/DOCS.md ("mods/dev/gdt/gdt.cpp -- Level 2 -> Level 1 call gate").
+// Far CALL through the GDT call-gate descriptor at selector 0x40 (RPL=3, the
+// max this ring-3-DPL gate accepts) -- same register-constraint shape as
+// syscall()'s "int $0x80" above, just a different transfer instruction.
+// level1_dispatch()'s args are (op, a, b, c, d); this wrapper only carries
+// four payload registers since no Level-1 operation needs a fifth yet.
+static inline uint32_t level1_call(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+    uint32_t ret;
+    asm volatile (
+        "lcall $0x43, $0"
+        : "=a"(ret)
+        : "a"(op), "b"(a), "c"(b), "d"(c), "S"(d)
+        : "memory"
+    );
+    return ret;
+}
+
 inline void cpu_get_MSR(uint32_t msr, uint32_t *lo, uint32_t *hi) {
     asm volatile("rdmsr" : "=a"(*lo), "=d"(*hi) : "c"(msr));
 }

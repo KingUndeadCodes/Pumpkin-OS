@@ -30,14 +30,14 @@ ring-transition GDT/TSS (Phase 0)" and "mods/dev/syscall/syscall.cpp —
 ring-3 syscall gate (Phase 1)") for the full design and what's already
 built.
 
-**Current focus:** "Move Wingman to ring 1" (below) is now DONE — Wingman's
-real input-worker task runs at ring 1, boot-verified. Next: third-party
-ELF window creation, now that there's a real Level 1 to build the Level
-2 → Level 1 call gate toward — see "Wingman: third-party ELF window
-creation" below. Still planned as a real syscall-style API (not
-`elf_exports[]`), but should go through a call gate into ring-1 Wingman
-once that mechanism exists, not a Level-0 `int 0x80` syscall as originally
-sketched — see that section for the updated plan.
+**Current focus:** "Move Wingman to ring 1" and "Level 2 → Level 1 call
+gate" (both below) are now DONE — Wingman's real input-worker task runs at
+ring 1, and a real x86 call gate (dispatched by operation number, like
+`int 0x80`'s `syscall_table[]`) lets ring-3 code reach it, boot-verified
+end-to-end with a throwaway pilot. Next: third-party ELF window creation
+— see "Wingman: third-party ELF window creation" below, now updated to
+target `level1_table[]` entries reached via the call gate instead of new
+`int 0x80` syscalls.
 
 ---
 
@@ -80,23 +80,94 @@ code can't execute `cli` at all).
 
 ---
 
+## sprintf()/itoa() standards fix — DONE
+
+`mods/std/string.cpp`'s `sprintf()` and `itoa()` are now a proper standard
+subset: `%d`/`%i`/`%u`/`%o`/`%x`/`%X`/`%c`/`%s`/`%p`/`%%`, the `-`
+(left-justify) and `0` (zero-pad) flags, and a numeric field width.
+Deliberately no precision (`.N`), length modifiers (`l`/`ll`/`h`), or
+float conversions (`%f`/`%e`/`%g`) — nothing in this codebase is 64-bit or
+float, and there's no float-formatting infrastructure to speak of in a
+freestanding kernel; scope matched to what's actually used plus what's
+genuinely standard for integer/string formatting, not a full libc printf.
+
+Root cause of the bug that surfaced this (see "Level 2 → Level 1 call
+gate" below): `itoa()` never handled negative numbers correctly for any
+caller — `val % base` on a negative `int` in C produces a negative
+remainder, which then indexed the digit-lookup string with a negative
+offset (undefined behavior, reads whatever memory precedes the string
+literal). `sprintf()`'s `%x`/`%X`/`%u`/`%o` cases made this worse by always
+calling `itoa(val, 10)` regardless of the requested base — the base was
+silently ignored, and large unsigned values (e.g. `0xCA11DA7E` implicitly
+narrowed to a negative `int`) hit the negative-modulo bug on top of that.
+
+Fixed by splitting into `itoa()` (signed, base-10-aware — negates via
+unsigned arithmetic to dodge `-INT_MIN` overflow, then formats the
+magnitude) and a new `utoa()` companion (always unsigned, any base),
+both built on a shared `format_uint()` helper. `sprintf()` now calls the
+correct one for each conversion and actually passes the requested base
+through. Boot-verified with 11 cases (`%d` zero/positive/negative, `%u`
+of `-1` unsigned-wrapping to `4294967295`, `%o`, `%x`/`%X` case, zero-pad
+with/without a sign, left-justify, and a mixed `%c%s%%` line) via a
+throwaway boot-time test (since removed), all passing; re-confirmed the
+real call sites already in the codebase (`fibbanoci`, free-heap-bytes,
+Explorer's "Page %d/%d", WidgetDemo's slider value) still render
+correctly with zero regression.
+
+---
+
+## Level 2 → Level 1 call gate — DONE
+
+A real x86 call gate now lets ring-3 ("Level 2") code reach ring-1
+("Level 1", e.g. Wingman) code, dispatched by operation number exactly
+like `int 0x80`'s `syscall_table[]` — one GDT call-gate descriptor
+(selector `0x40`), not one gate per operation. See `docs/DOCS.md`
+("mods/dev/gdt/gdt.cpp — Level 2 → Level 1 call gate") for the full
+writeup: the `CallGateEntry`/`GDTSetCallGate()` descriptor, `TSS.ESP1/SS1`
+wiring (`GDTSetRing1Stack()`, refreshed every context switch like `ESP0`
+already was, plus a new per-task `ring1_stack_top`), the
+`mods/dev/callgate/callgate.asm`/`.cpp` trampoline + `level1_dispatch()`/
+`level1_table[]`, and the `level1_call()` caller-side wrapper
+(`mods/dev/port.cpp`). Boot-verified end-to-end with a throwaway ring-3
+pilot task (since removed): far call gate transitions to CPL=1, confirmed
+by the target reading its own `CS`, correct sentinel returned, clean
+exit, zero faults; full Wingman interaction re-verified with zero
+regression.
+
+Currently has exactly one `level1_table[]` entry (`level1_ping`, a
+mechanism-proof pilot). Real Level-1 operations (window create/blit/poll/
+close) are the next step — see "Wingman: third-party ELF window creation"
+below, updated to target this mechanism.
+
+**Follow-up items surfaced by this work, not fixed here:**
+- ~~`mods/std/string.cpp`'s `sprintf()`...~~ — **DONE**, see "sprintf()/
+  itoa() standards fix" below.
+- A real Level-2 ELF task loaded via `elf_spawn()` will need its own
+  `mark_region_user()` call over its own loaded pages at load time — not
+  built here, since no Level-2 program exists yet to load. (The pilot task
+  above worked around this by marking the whole kernel image temporarily,
+  since its code lived in the kernel binary itself, not a loaded ELF —
+  that workaround was removed along with the rest of the pilot.)
+
+---
+
 ## Wingman: third-party ELF window creation
 
 Not started — planned, see
 `/Users/kingundead/.claude/plans/let-s-take-a-break-enchanted-cherny.md`
-for the full design (note: written before the ring-1 move above landed,
-so its "new int 0x80 syscall" framing is superseded by the "current focus"
-note above — the destination API shape needs revisiting once Level 2 →
-Level 1 call gates exist, rather than adding more Level-0 syscalls for
-this). Goal: a separate `.elf` binary (à la `main.asm`/`main.elf`, the
-only userspace-ELF precedent in this repo today) can call new syscalls to
-create a Wingman window, blit a whole ARGB framebuffer into it, poll for
+for the full design (note: written before the Level 2 → Level 1 call gate
+above existed, so its "new int 0x80 syscall" framing is superseded — new
+Level-1 operations should be `level1_table[]` entries reached via
+`level1_call()`, mirroring `level1_ping`, not new Level-0 `int 0x80`
+syscalls). Goal: a separate `.elf` binary (à la `main.asm`/`main.elf`, the
+only userspace-ELF precedent in this repo today) can call into Wingman to
+create a window, blit a whole ARGB framebuffer into it, poll for
 keyboard/mouse events, and close it — without being statically linked into
 the kernel the way `FileManager`/`MessageBox`/`WidgetDemo` are.
 
-- [ ] New syscalls in `syscall_table[]` (`mods/dev/syscall/syscall.cpp`):
-      `sys_wingman_create_window`, `sys_wingman_blit`,
-      `sys_wingman_poll_event`, `sys_wingman_close_window`.
+- [ ] New `level1_table[]` entries (`mods/dev/callgate/callgate.cpp`):
+      `level1_wingman_create_window`, `level1_wingman_blit`,
+      `level1_wingman_poll_event`, `level1_wingman_close_window`.
 - [ ] New `mods/core/wingman/wingman_syscall.h`/`.cpp` implementing them:
       an `ExternalApp : public WingmanApp` whose input delegates push
       events to a ring buffer instead of drawing, a handle table with
@@ -106,15 +177,18 @@ the kernel the way `FileManager`/`MessageBox`/`WidgetDemo` are.
 - [ ] Blit path presents via `WindowManager::composite()` +
       `redraw_screen_rect()`, the same sequence
       `handleMouseEvent()`/`handleKeyboardEvent()` already end with.
-- [ ] Best-effort window cleanup on `sys_exit()`; abnormal task death
-      (crash/kill, never reaching `sys_exit`) still leaks the window —
+- [ ] Best-effort window cleanup on task exit; abnormal task death
+      (crash/kill, never reaching a clean exit) still leaks the window —
       known limitation, same shape as the existing `syscall_fd_table[]`
       ownership gap, not fixed here (needs a task-death hook that doesn't
       exist yet — candidate future item once the tasking reaper supports
       per-task exit callbacks).
+- [ ] The ELF this runs from needs its own pages `mark_region_user()`'d at
+      load time (see the call-gate follow-up item above) — currently
+      unbuilt, since `elf_spawn()` doesn't do this for any ELF yet.
 - [ ] Small NASM test program (this repo has no userspace C toolchain)
-      exercising the full syscall set, boot-verified alongside the
-      existing Explorer/MessageBox/WidgetDemo windows.
+      exercising the full call-gate operation set, boot-verified alongside
+      the existing Explorer/MessageBox/WidgetDemo windows.
 - [ ] `docs/DOCS.md` writeup once implemented.
 
 ---
@@ -409,6 +483,36 @@ All Phase 0 hardening items below are done.
 ---
 
 ## Miscellaneous — parked, revisit later
+
+### `realloc()` leaks memory on every shrink
+
+Found (2026-08-03) during a code review of `mods/std/stdlib.cpp`'s
+allocator, requested by the user, not tied to any active project.
+`realloc()`'s shrink path (`stdlib.cpp` — `if (size <= block->size)`)
+calls `split_block(block, size)` to trim the block down to the smaller
+requested size, then just returns `ptr`. `split_block()` creates the
+leftover remainder and stores it at `block->next`, but that only becomes
+live free-list data once the caller splices it into `free_list` —
+`malloc()` does this correctly right after its own `split_block()` call
+(the "remove from free list" step re-links `free_list`/`prev_block->next`
+to the remainder in the same motion). `realloc()`'s shrink path never
+performs that splice: the remainder is allocated, initialized, and then
+referenced by nothing — a silent memory leak on every single shrinking
+`realloc()` call, growing unboundedly over uptime with no way to reclaim
+it short of a reboot.
+
+Root cause is really `split_block()`'s calling contract: it half-completes
+a free-list splice and implicitly expects the caller to finish it, which
+is exactly the kind of contract that's easy to satisfy once (in `malloc()`)
+and forget the second time (in `realloc()`). Not fixed yet. Two ways to
+fix, either works: (a) have `realloc()`'s shrink path explicitly push the
+remainder (`block->next` after the `split_block()` call) onto `free_list`,
+matching what `malloc()` does; or (b) the more robust fix, change
+`split_block()` itself to splice the remainder into `free_list` as part of
+what it does, so this contract can't be gotten wrong by a future caller
+either. No coalescing exists in `free()` either (a separate, structural
+gap, not a bug), so nothing else in the allocator would silently absorb
+this leaked memory back in the meantime.
 
 ### `README.md` still says "Everything runs in ring 0"
 

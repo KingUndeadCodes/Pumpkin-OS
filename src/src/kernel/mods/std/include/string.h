@@ -12,6 +12,7 @@ int sprintf(char* buffer, const char* format, ...);
 
 int atoi(char *s);
 char* itoa(int val, int base);
+char* utoa(unsigned int val, int base);
 char* strtok(char *str, const char *delim);
 size_t strlen(const char* str);
 size_t strspn(const char* str1, const char* str2);

@@ -5,3 +5,4 @@
 void GDTInstall(void);
 void TSSInstall(void);
 void GDTSetKernelStack(uint32_t esp0);
+void GDTSetRing1Stack(uint32_t esp1);
