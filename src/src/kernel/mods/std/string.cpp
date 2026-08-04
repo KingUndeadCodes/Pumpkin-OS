@@ -34,9 +34,13 @@ static void sprintf_write(char** buf_ptr, const char* text, int width, bool left
 // support precision (.N), length modifiers (l/ll/h), or float conversions
 // (%f/%e/%g) -- nothing here is 64-bit or float, and this is a
 // freestanding kernel with no float-formatting infrastructure to speak of.
-int sprintf(char* buffer, const char* format, ...) {
-    va_list list;
-    va_start(list, format);
+//
+// Split into vsprintf() (the real implementation) + sprintf() (a 3-line
+// va_start/va_end wrapper) so callers that already have a va_list --
+// e.g. a caller's own variadic logging wrapper -- can format without a
+// second, redundant va_start. Mirrors serial.cpp's existing
+// printf_serial()/vprintf_serial() split.
+int vsprintf(char* buffer, const char* format, va_list list) {
     char* buf_ptr = buffer;
 
     for (int i = 0; format[i]; ++i) {
@@ -124,8 +128,15 @@ int sprintf(char* buffer, const char* format, ...) {
     }
 
     *buf_ptr = '\0';
-    va_end(list);
     return buf_ptr - buffer;
+}
+
+int sprintf(char* buffer, const char* format, ...) {
+    va_list list;
+    va_start(list, format);
+    int result = vsprintf(buffer, format, list);
+    va_end(list);
+    return result;
 }
 
 char* strchr(const char *str, int c) {

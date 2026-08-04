@@ -82,17 +82,26 @@ static task_t* pick_next(task_t* cur) {
 // Scheduler lock
 // ----------------------
 // See docs/DOCS.md ("mods/dev/tasking/tasking.cpp" section) for why the
-// increment/decrement need their own guard here.
+// increment/decrement need their own guard here. g_sched_lock is a nesting
+// *counter*, not a mutex -- callers never block waiting on each other, they
+// just need the increment/decrement itself to not be torn by a timer tick
+// landing mid-update. That's a plain atomic-RMW problem, not a mutual-
+// exclusion one, so this uses the same lock-prefixed compiler builtins
+// mods/dev/spinlock.h is built on (legal at any CPL, no cli involved) --
+// cli-based enter_critical()/exit_critical() used to be here instead, which
+// worked until elf_spawn() (mods/dev/elf/elf.cpp) started calling
+// sched_lock() from the ring-1 input-worker task (launching an ELF from
+// Explorer), where cli is illegal and #GP-faulted immediately.
 static int g_sched_lock = 0;
 extern "C" void sched_lock(void) {
-    unsigned long flags = enter_critical();
-    g_sched_lock++;
-    exit_critical(flags);
+    __sync_fetch_and_add(&g_sched_lock, 1);
 }
 extern "C" void sched_unlock(void) {
-    unsigned long flags = enter_critical();
-    if (g_sched_lock) g_sched_lock--;
-    exit_critical(flags);
+    int old;
+    do {
+        old = g_sched_lock;
+        if (old == 0) return; // never go negative on an unbalanced call
+    } while (!__sync_bool_compare_and_swap(&g_sched_lock, old, old - 1));
 }
 
 // ----------------------

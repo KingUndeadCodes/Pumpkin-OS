@@ -301,6 +301,28 @@ the kernel the way `FileManager`/`MessageBox`/`WidgetDemo` are.
 
 ---
 
+## Wingman loaded as a separate binary/module — long-term goal
+
+Flagged 2026-08-03 (user). Today Wingman is privilege-separated (its own
+ring-1 task) but not load-separated: every Wingman `.cpp` file
+(`wingman.o`, `manager.o`, `window.o`, `draw.o`, `explorerWingman.o`,
+etc.) is compiled and statically linked directly into the one
+`kernel.bin`/`image.bin` image (`src/src/kernel/Makefile`), the same as
+the rest of the kernel — there's no separate loading step or module
+boundary for it at build or boot time. Long-term goal: have the kernel
+load Wingman as a discrete binary/module at boot instead, rather than it
+being baked into the kernel image.
+
+Not started — no design yet. Likely needs its own loader path distinct
+from the ring-3 user-ELF pipeline (`mods/dev/elf/elf.cpp`), since Wingman
+needs to land at ring 1 and be trusted, not run through the same
+untrusted-program loading `elf_spawn()` does. Related to, but distinct
+from, "Wingman: third-party ELF window creation" above (that's about
+*other* programs calling into an already-running Wingman; this is about
+Wingman itself no longer being statically linked into the kernel).
+
+---
+
 ## Priority 1 — Do next
 
 Small, self-contained, no dependency on tasking. Ordered by recommended
@@ -592,16 +614,19 @@ All Phase 0 hardening items below are done.
 
 ## Miscellaneous — parked, revisit later
 
-### `README.md` still says "Everything runs in ring 0"
+### ~~`README.md` still says "Everything runs in ring 0"~~ — DONE
 
-Flagged 2026-07-21 (user). `README.md:3` — "no ring 3. Everything runs in
-ring 0, single address space, TempleOS-style, by design." — is now stale
-given the active ring architecture work (see "Recently completed" /
-[[project-ring-architecture]] equivalent). Not updated yet on purpose:
-Phase 0's pilot ring-3 task is a throwaway proof-of-concept, not a real
-subsystem running outside ring 0, so the claim is still substantively true
-today. Update once a real phase (Level 1 move, or Level 2 programs
-actually running) makes it genuinely false, not before.
+Flagged 2026-07-21 (user), deliberately left stale until a real phase (not
+just Phase 0's throwaway pilot) made the claim genuinely false. The
+ring-1 Wingman move did exactly that — updated `README.md` to describe
+the actual three-tier status: ring 0 (Level 0, kernel) and ring 1
+(Level 1, Wingman) both live and boot-verified; ring 3 (Level 2, generic
+programs) has its call gate built but no ELF task actually runs there yet
+(`elf_spawn()` still creates ring-0 tasks) — see "Wingman: third-party
+ELF window creation" above for that remaining gap. Also fixed the
+adjacent "preemptive multitasking ... currently not enabled" bullet,
+which was even more stale (tasking has been live and load-bearing for
+this whole session's work).
 
 ### `KERNEL_LOCATION` (`0x400000`) is independently hardcoded in three places
 
@@ -828,7 +853,7 @@ ramfs/scheduler-lock work — just in places that pass didn't cover:
   Left as-is with a comment explaining the verdict rather than guarding a
   reader that doesn't exist yet.
 
-**New, unrelated bug found while boot-testing this batch**: launching
+~~**New, unrelated bug found while boot-testing this batch**: launching
 `main.elf` from Explorer triggers a `#GP` fault — `elf_load_stage1()`'s
 `printf_serial()` debug logging does raw port I/O (`write_serial()` ->
 `inb`/`outb`), illegal above ring 0, and this loading code runs
@@ -839,7 +864,23 @@ touched this session before now) — this has been broken since Wingman
 moved to ring 1 earlier this session, just never boot-tested via an
 actual ELF launch until now. Needs the same `wm_log()`-style syscall-based
 logging fix `wingman.cpp`/`explorer.cpp`/`widgetdemo.cpp` already got.
-Not fixed here — out of scope for this concurrency pass.
+Not fixed here — out of scope for this concurrency pass.~~ — DONE, and
+turned out to be **two stacked bugs**, not one. Fixed `elf.cpp`'s
+`printf_serial()` calls with a new `elf_log()` helper (routing through
+`sys_write`, same pattern as `wm_log()`) built on a new `vsprintf()`
+factored out of `mods/std/string.cpp`'s `sprintf()`. Re-testing after
+that surfaced a *second*, previously-flagged-but-dormant bug:
+`elf_spawn()`'s `sched_lock()` call is also `cli`-based, illegal at ring
+1 — exactly the "would need the same spinlock treatment if that ever
+changes" gap this file already noted for `sched_lock()`. Fixed by
+switching `sched_lock()`/`sched_unlock()` (`mods/dev/tasking/tasking.cpp`)
+from `cli`-based critical sections to lock-prefixed atomic
+increment/decrement (a nesting *counter*, not a mutex, so a real spinlock
+would have been the wrong primitive — see `docs/DOCS.md` for why). See
+`docs/DOCS.md` ("Launching an ELF from Explorer — two ring-1 bugs fixed")
+for the full writeup. Boot-verified by reproducing the exact original
+scenario: `main.elf` now launches and runs to completion from Explorer,
+prompt printed, typed input echoed back correctly, zero faults.
 
 #### GUI rendering performance
 

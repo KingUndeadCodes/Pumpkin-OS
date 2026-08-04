@@ -1,6 +1,6 @@
 # Pumpkin OS
 
-A hobby x86 (32-bit protected mode) operating system built from a custom bootloader on up — no GRUB, no ring 3. Everything runs in ring 0, single address space, TempleOS-style, by design.
+A hobby x86 (32-bit protected mode) operating system built from a custom bootloader on up — no GRUB. Moving toward a three-tier ring model: the kernel runs in ring 0 (Level 0), trusted system software like Wingman (the GUI) runs in ring 1 (Level 1), and generic programs are intended to eventually run in ring 3 (Level 2) reached through a real x86 call gate. The ring-0/ring-1 split and the call gate itself are both built and boot-verified; ELF programs still run as ring-0 tasks today, not ring 3 yet — see [docs/TODO.md](docs/TODO.md) for where that stands.
 
 ## Cloning
 
@@ -27,7 +27,7 @@ git submodule update --init --recursive
 - **Storage** — a RAM-backed filesystem (RAMFS) behind a small VFS layer, with `fopen`/`fread`/`fwrite`-style stdio on top.
 - **ELF loading and execution** — loads and runs `ET_REL`/relocatable ELF binaries off disk.
 - **Audio playback** — WAV and MP3 (via the vendored `minimp3` submodule) playback through the AC97 codec.
-- **Preemptive multitasking** — a round-robin scheduler exists (`mods/dev/tasking`) but is currently not enabled; see [docs/TODO.md](docs/TODO.md) for what's gating turning it on.
+- **Preemptive multitasking** — a round-robin scheduler (`mods/dev/tasking`), enabled and in active use: the GUI's input handling, background tasks, and every launched ELF program all run as real preemptible tasks.
 - **Fault handling** — recoverable vs. fatal exception handling, with register/stack-trace diagnostics over serial and a real panic screen for fatal faults.
 
 ## Building and running

@@ -6,7 +6,8 @@
 #include <stdbool.h>
 #include <stdarg.h>
 
-int sprintf(char* buffer, const char* format, ...); 
+int sprintf(char* buffer, const char* format, ...);
+int vsprintf(char* buffer, const char* format, va_list list);
 
 // #define atoa(x) #x
 

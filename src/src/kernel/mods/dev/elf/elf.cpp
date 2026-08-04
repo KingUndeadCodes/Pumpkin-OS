@@ -2,10 +2,32 @@
 #include <stdint.h>
 #include <stdarg.h>
 #include "../tasking/tasking.h"
-#include "../serial/serial.h"
 #include "../syscall/syscall.h"
+#include "../port.cpp"
 
 // This needs to be worked on.
+
+// Ring-1-safe replacement for printf_serial() -- see docs/DOCS.md
+// ("mods/dev/elf/elf.cpp -- ring-1-safe logging"). printf_serial()
+// ultimately calls write_serial(), which does raw outb/inb port I/O --
+// illegal above ring 0. Every function below runs synchronously on
+// whatever task handles the Explorer click that triggers an ELF load
+// (currently the ring-1 input-worker task), well before elf_spawn()
+// creates the new task -- this has been silently broken (a #GP the
+// moment any of these logged anything) ever since Wingman moved to
+// ring 1, just never boot-tested via an actual ELF launch until it was
+// found. Routes through sys_write (fd=2/serial) instead, matching
+// Wingman's existing wm_log() helpers -- loses the timestamp/color-coded
+// Type prefix printf_serial() normally adds, acceptable for these
+// failure-path diagnostic logs.
+static void elf_log(const char* fmt, ...) {
+    char buf[256];
+    va_list args;
+    va_start(args, fmt);
+    vsprintf(buf, fmt, args);
+    va_end(args);
+    syscall(2 /* sys_write */, 2 /* fd: serial */, (uint32_t)buf, strlen(buf), 0, 0);
+}
 
 static inline Elf32_Shdr *elf_sheader(Elf32_Ehdr *hdr) {
     return (Elf32_Shdr *)((uint8_t *)hdr + (uintptr_t)hdr->e_shoff);
@@ -107,24 +129,24 @@ static int elf_get_symval(Elf32_Ehdr *hdr, int table, uint32_t idx) {
 
     Elf32_Shdr *symtab = elf_section(hdr, table);
     if (!symtab) {
-        printf_serial(false, FAIL, "ERROR: symtab section %d not found\n", table);
+        elf_log("ERROR: symtab section %d not found\n", table);
         return ELF_RELOC_ERR;
     }
     if (symtab->sh_entsize == 0) {
-        printf_serial(false, FAIL, "ERROR: symtab section %d has sh_entsize == 0\n", table);
+        elf_log("ERROR: symtab section %d has sh_entsize == 0\n", table);
         return ELF_RELOC_ERR;
     }
 
     uint32_t symtab_entries = symtab->sh_size / symtab->sh_entsize;
     if (idx >= symtab_entries) {
-        printf_serial(false, FAIL, "Symbol Index out of Range (%d:%u).\n", table, idx);
+        elf_log("Symbol Index out of Range (%d:%u).\n", table, idx);
         return ELF_RELOC_ERR;
     }
 
     /* get pointer to symbol table data (file-backed or allocated) */
     Elf32_Sym *symbols = (Elf32_Sym *)elf_section_data(hdr, symtab);
     if (!symbols) {
-        printf_serial(false, FAIL, "ERROR: symtab data for section %d is NULL\n", table);
+        elf_log("ERROR: symtab data for section %d is NULL\n", table);
         return ELF_RELOC_ERR;
     }
     Elf32_Sym *symbol = &symbols[idx];
@@ -133,12 +155,12 @@ static int elf_get_symval(Elf32_Ehdr *hdr, int table, uint32_t idx) {
         /* External symbol: look up in linked string table and call elf_lookup_symbol */
         Elf32_Shdr *strtab = elf_section(hdr, symtab->sh_link);
         if (!strtab) {
-            printf_serial(false, FAIL, "ERROR: symtab linked strtab %u missing\n", symtab->sh_link);
+            elf_log("ERROR: symtab linked strtab %u missing\n", symtab->sh_link);
             return ELF_RELOC_ERR;
         }
         const char *strbase = (const char *)elf_section_data(hdr, strtab);
         if (!strbase) {
-            printf_serial(false, FAIL, "ERROR: strtab data is NULL for section %u\n", symtab->sh_link);
+            elf_log("ERROR: strtab data is NULL for section %u\n", symtab->sh_link);
             return ELF_RELOC_ERR;
         }
         const char *name = strbase + symbol->st_name;
@@ -149,7 +171,7 @@ static int elf_get_symval(Elf32_Ehdr *hdr, int table, uint32_t idx) {
             if ((ELF32_ST_BIND(symbol->st_info) & STB_WEAK)) {
                 return 0; /* weak symbol resolves to 0 */
             } else {
-                printf_serial(false, FAIL, "Undefined External Symbol : %s.\n", name);
+                elf_log("Undefined External Symbol : %s.\n", name);
                 return ELF_RELOC_ERR;
             }
         } else {
@@ -162,12 +184,12 @@ static int elf_get_symval(Elf32_Ehdr *hdr, int table, uint32_t idx) {
         /* internal symbol: locate referenced section and compute runtime address */
         Elf32_Shdr *target = elf_section(hdr, symbol->st_shndx);
         if (!target) {
-            printf_serial(false, FAIL, "ERROR: symbol references invalid section %u\n", symbol->st_shndx);
+            elf_log("ERROR: symbol references invalid section %u\n", symbol->st_shndx);
             return ELF_RELOC_ERR;
         }
         void *target_base = elf_section_data(hdr, target);
         if (!target_base) {
-            printf_serial(false, FAIL, "ERROR: target section %u has no data\n", symbol->st_shndx);
+            elf_log("ERROR: target section %u has no data\n", symbol->st_shndx);
             return ELF_RELOC_ERR;
         }
         /* symbol->st_value is the offset inside the section */
@@ -228,7 +250,7 @@ static int elf_load_stage1(Elf32_Ehdr *hdr) {
             if (section->sh_flags & SHF_ALLOC) {
                 void *mem = malloc(section->sh_size);
                 if (!mem) {
-                    printf_serial(false, FAIL, "ERROR: malloc failed allocating %u bytes for section %u\n",
+                    elf_log("ERROR: malloc failed allocating %u bytes for section %u\n",
                            (unsigned)section->sh_size, i);
                     return ELF_RELOC_ERR;
                 }
@@ -237,7 +259,7 @@ static int elf_load_stage1(Elf32_Ehdr *hdr) {
                 /* store runtime pointer in sh_addr and clear sh_offset to indicate no file data */
                 section->sh_addr = (Elf32_Addr)(uintptr_t)mem;
                 section->sh_offset = 0;
-                printf_serial(false, INFO, "DEBUG: Allocated %u bytes for section %u at %p.\n",
+                elf_log("DEBUG: Allocated %u bytes for section %u at %p.\n",
                        (unsigned)section->sh_size, i, mem);
             }
         }
@@ -248,24 +270,24 @@ static int elf_load_stage1(Elf32_Ehdr *hdr) {
 
 static int elf_do_reloc(Elf32_Ehdr *hdr, Elf32_Rel *rel, Elf32_Shdr *reltab_section) {
     if (!reltab_section) {
-        printf_serial(false, FAIL, "ERROR: reltab_section is NULL\n");
+        elf_log("ERROR: reltab_section is NULL\n");
         return ELF_RELOC_ERR;
     }
     Elf32_Shdr *target_section = elf_section(hdr, reltab_section->sh_info);
     if (!target_section) {
-        printf_serial(false, FAIL, "ERROR: target section (sh_info=%u) missing\n", (unsigned)reltab_section->sh_info);
+        elf_log("ERROR: target section (sh_info=%u) missing\n", (unsigned)reltab_section->sh_info);
         return ELF_RELOC_ERR;
     }
 
     uint8_t *base = (uint8_t *)elf_section_data(hdr, target_section);
     if (!base) {
-        printf_serial(false, FAIL, "ERROR: target section %u has no base pointer\n", (unsigned)reltab_section->sh_info);
+        elf_log("ERROR: target section %u has no base pointer\n", (unsigned)reltab_section->sh_info);
         return ELF_RELOC_ERR;
     }
 
     /* sanity check offset */
     if ((uintptr_t)rel->r_offset + sizeof(int) > (uintptr_t)target_section->sh_size) {
-        printf_serial(false, FAIL, "ERROR: relocation offset out of bounds (off=%u secsize=%u)\n",
+        elf_log("ERROR: relocation offset out of bounds (off=%u secsize=%u)\n",
                (unsigned)rel->r_offset, (unsigned)target_section->sh_size);
         return ELF_RELOC_ERR;
     }
@@ -291,7 +313,7 @@ static int elf_do_reloc(Elf32_Ehdr *hdr, Elf32_Rel *rel, Elf32_Shdr *reltab_sect
             break;
         }
         default:
-            printf_serial(false, FAIL, "Unsupported Relocation Type (%u).\n", (unsigned)ELF32_R_TYPE(rel->r_info));
+            elf_log("Unsupported Relocation Type (%u).\n", (unsigned)ELF32_R_TYPE(rel->r_info));
             return ELF_RELOC_ERR;
     }
     return symval;
@@ -303,18 +325,12 @@ static int elf_load_stage2(Elf32_Ehdr *hdr) {
 
     unsigned int i, idx;
     for (i = 0; i < hdr->e_shnum; i++) {
-        /*
-        char* string = (char*)malloc(50);
-        sprintf_serial(false, FAIL, string, "DEBUG: Processing section %u/%u\n", i + 1, hdr->e_shnum);
-        serial_write_string(string);
-        free(string);
-        */
-		// printf_serial(false, FAIL, "DEBUG: Processing section %u/%u\n", i + 1, hdr->e_shnum);
+		// elf_log("DEBUG: Processing section %u/%u\n", i + 1, hdr->e_shnum);
         Elf32_Shdr *section = &shdr[i];
 
         if (section->sh_type == SHT_REL) {
             if (section->sh_entsize == 0) {
-                printf_serial(false, FAIL, "ERROR: relocation section %u has sh_entsize == 0\n", i);
+                elf_log("ERROR: relocation section %u has sh_entsize == 0\n", i);
                 return ELF_RELOC_ERR;
             }
             uint32_t entries = section->sh_size / section->sh_entsize;
@@ -322,7 +338,7 @@ static int elf_load_stage2(Elf32_Ehdr *hdr) {
             /* get pointer to the relocation table (file-backed or in-memory) */
             Elf32_Rel *rel_table = (Elf32_Rel *)elf_section_data(hdr, section);
             if (!rel_table) {
-                printf_serial(false, FAIL, "ERROR: could not get relocation table pointer for section %u\n", i);
+                elf_log("ERROR: could not get relocation table pointer for section %u\n", i);
                 return ELF_RELOC_ERR;
             }
 
@@ -330,7 +346,7 @@ static int elf_load_stage2(Elf32_Ehdr *hdr) {
                 Elf32_Rel *rel = &rel_table[idx];
                 int result = elf_do_reloc(hdr, rel, section);
                 if (result == ELF_RELOC_ERR) {
-                    printf_serial(false, FAIL, "Failed to relocate symbol (rel idx %u in section %u).\n", idx, i);
+                    elf_log("Failed to relocate symbol (rel idx %u in section %u).\n", idx, i);
                     return ELF_RELOC_ERR;
                 }
             }
@@ -371,7 +387,7 @@ void *load_segment_to_memory(void *mem, Elf64_Phdr *phdr, int elf_fd) {
 
 void assert(bool condition, const char* message, bool* error) {
     if (!condition) {
-        printf_serial(false, FAIL, "Assertion failed: %s\n", message);
+        elf_log("Assertion failed: %s\n", message);
         *error = true;
         return;
     }
@@ -394,13 +410,13 @@ bool elf_check_file(const Elf32_Ehdr* ehdr) {
 // read.
 static bool elf_validate_bounds(const Elf32_Ehdr* ehdr, size_t buffer_size) {
     if (buffer_size < sizeof(Elf32_Ehdr)) {
-        printf_serial(false, FAIL, "ELF: file too small for header (%u bytes)\n", (unsigned)buffer_size);
+        elf_log("ELF: file too small for header (%u bytes)\n", (unsigned)buffer_size);
         return false;
     }
     if (ehdr->e_shnum != 0) {
         if ((size_t)ehdr->e_shoff > buffer_size ||
             ehdr->e_shnum > (buffer_size - ehdr->e_shoff) / sizeof(Elf32_Shdr)) {
-            printf_serial(false, FAIL, "ELF: section header table out of bounds (shoff=%u shnum=%u size=%u)\n",
+            elf_log("ELF: section header table out of bounds (shoff=%u shnum=%u size=%u)\n",
                 (unsigned)ehdr->e_shoff, (unsigned)ehdr->e_shnum, (unsigned)buffer_size);
             return false;
         }
@@ -408,7 +424,7 @@ static bool elf_validate_bounds(const Elf32_Ehdr* ehdr, size_t buffer_size) {
     if (ehdr->e_phnum != 0) {
         if ((size_t)ehdr->e_phoff > buffer_size ||
             ehdr->e_phnum > (buffer_size - ehdr->e_phoff) / sizeof(Elf32_Phdr)) {
-            printf_serial(false, FAIL, "ELF: program header table out of bounds (phoff=%u phnum=%u size=%u)\n",
+            elf_log("ELF: program header table out of bounds (phoff=%u phnum=%u size=%u)\n",
                 (unsigned)ehdr->e_phoff, (unsigned)ehdr->e_phnum, (unsigned)buffer_size);
             return false;
         }
@@ -430,12 +446,12 @@ static inline void *elf_load_rel(Elf32_Ehdr *hdr) {
 	int result;
     result = elf_load_stage1(hdr);
     if(result == ELF_RELOC_ERR) {
-		printf_serial(false, FAIL, "%s", "Unable to load ELF file.\n");
+		elf_log("%s", "Unable to load ELF file.\n");
 		return NULL;
 	}
 	result = elf_load_stage2(hdr);
 	if(result == ELF_RELOC_ERR) {
-		printf_serial(false, FAIL, "%s", "Unable to load ELF file.\n");
+		elf_log("%s", "Unable to load ELF file.\n");
 		return NULL;
 	}
 	// TODO : Parse the program header (if present)
@@ -444,7 +460,7 @@ static inline void *elf_load_rel(Elf32_Ehdr *hdr) {
 		entry = (void*)hdr->e_entry;
 	}
 	if (!entry) {
-		printf_serial(false, FAIL, "%s", "ELF: could not resolve _start entry point.\n");
+		elf_log("%s", "ELF: could not resolve _start entry point.\n");
 	}
 	return entry;
 }
@@ -454,11 +470,11 @@ void* elf_load_file(void* b, size_t buffer_size) {
 	// Elf32_Ehdr* ehdr = (Elf32_Ehdr*)b;
 	Elf32_Ehdr* ehdr = (Elf32_Ehdr*)b;
     if (!elf_validate_bounds(ehdr, buffer_size)) {
-        printf_serial(false, FAIL, "%s", "ELF cannot be loaded.\n");
+        elf_log("%s", "ELF cannot be loaded.\n");
         return NULL;
     }
     if (!elf_check_supported(ehdr)) {
-        printf_serial(false, FAIL, "%s", "ELF cannot be loaded.\n");
+        elf_log("%s", "ELF cannot be loaded.\n");
         return NULL;
     }
     switch (ehdr->e_type) {
@@ -481,7 +497,7 @@ task_t* elf_spawn(void *entry_point) {
     if (!entry_point) return NULL;
     void* stack = malloc(ELF_TASK_STACK_SIZE);
     if (!stack) {
-        printf_serial(false, FAIL, "%s", "ELF: failed to allocate task stack.\n");
+        elf_log("%s", "ELF: failed to allocate task stack.\n");
         return NULL;
     }
     // See docs/DOCS.md ("p-kernel.cpp — kernel_main() task-creation race")
@@ -493,7 +509,7 @@ task_t* elf_spawn(void *entry_point) {
     sched_unlock();
     if (!t) {
         free(stack);
-        printf_serial(false, FAIL, "%s", "ELF: failed to create task.\n");
+        elf_log("%s", "ELF: failed to create task.\n");
         return NULL;
     }
     t->stack_base = stack; // dynamically allocated -- reaper frees this on exit
@@ -503,13 +519,13 @@ task_t* elf_spawn(void *entry_point) {
 /*
 int main(int argc, char** argv) {
     if (argc < 2) {
-        printf_serial(false, FAIL, "Usage: %s <elf_file>\n", argv[0]);
+        elf_log("Usage: %s <elf_file>\n", argv[0]);
         return 1;
     }
     const char* elf_file = argv[1];
     FILE* fp = fopen(elf_file, "rb");
     if (!fp) {
-        printf_serial(false, FAIL, "Failed to open file: %s\n", elf_file);
+        elf_log("Failed to open file: %s\n", elf_file);
         return 1;
     }
     fseek(fp, 0, SEEK_END);
@@ -517,13 +533,13 @@ int main(int argc, char** argv) {
     fseek(fp, 0, SEEK_SET);
     void* buffer = malloc(file_size);
     if (!buffer) {
-        printf_serial(false, FAIL, "Failed to allocate memory for file\n");
+        elf_log("Failed to allocate memory for file\n");
         fclose(fp);
         return 1;
     }
     size_t read_size = fread(buffer, 1, file_size, fp);
     if (read_size != file_size) {
-        printf_serial(false, FAIL, "Failed to read file\n");
+        elf_log("Failed to read file\n");
         free(buffer);
         fclose(fp);
         return 1;

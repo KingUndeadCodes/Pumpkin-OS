@@ -5520,3 +5520,79 @@ task (since removed) confirmed `sys_open("/test.txt")`/`sys_close()`
 succeed correctly and `sys_read(fd=0)` blocks on real typed keyboard input
 ("bob" in, "bob" back out, no corruption) under the new stdin-stack
 locking.
+
+## Launching an ELF from Explorer -- two ring-1 bugs fixed
+
+The `#GP` fault flagged (not fixed) at the end of the Phase-0-part-2 pass
+above -- launching `main.elf` from Explorer crashes -- turned out to be
+**two separate, stacked bugs**, both the same root cause (code written
+assuming ring-0-only execution, now running at ring 1 because Wingman's
+input-worker task moved there) but in different files, discovered one
+after the other as each got fixed and boot-testing pushed further into
+the ELF-loading pipeline.
+
+**Bug 1: `mods/dev/elf/elf.cpp`'s `printf_serial()` debug/error logging.**
+`elf_load_stage1()`/`elf_load_stage2()`/`elf_do_reloc()`/`elf_get_symval()`/
+`elf_find_symbol_addr()`/`elf_validate_bounds()`/`elf_check_file()`/
+`elf_load_rel()`/`elf_load_file()`/`elf_spawn()` -- essentially every
+function in the file -- called `printf_serial()` for error/debug output,
+which ultimately calls `write_serial()` -> raw `outb`/`inb` port I/O.
+Illegal above ring 0, and this whole pipeline runs synchronously on
+whatever task handles the Explorer click (the ring-1 input-worker task),
+*before* `elf_spawn()` ever creates the new (ring-3) task for the program
+itself -- so this has been broken since Wingman moved to ring 1 earlier
+this session, just never exercised by an actual ELF launch until now.
+
+Fixed by adding a `vsprintf(char* buffer, const char* format, va_list
+list)` to `mods/std/string.cpp` (splitting it out of `sprintf()`, which
+is now a 3-line wrapper -- mirrors `serial.cpp`'s existing
+`printf_serial()`/`vprintf_serial()` split) and a new `elf_log()` helper
+local to `elf.cpp` that formats via `vsprintf()` into a stack buffer and
+sends it through `sys_write` (fd=2/serial) -- the same `wm_log()` pattern
+already used in `wingman.cpp`/`explorer.cpp`/`widgetdemo.cpp`. All ~35
+`printf_serial(false, FAIL/INFO, ...)` call sites in `elf.cpp` became
+`elf_log(...)` (mechanical, since `elf_log()` intentionally drops the
+timestamp/color-coded Type prefix the same way `wm_log()` already does,
+matching that precedent exactly). `serial.h`'s include was dropped from
+`elf.cpp` (no longer used) in favor of `../port.cpp` for `syscall()`.
+
+**Bug 2, found after fixing bug 1 and re-testing: `sched_lock()`/
+`sched_unlock()` (`mods/dev/tasking/tasking.cpp`) are also `cli`-based.**
+`elf_spawn()` calls `sched_lock()` around its `task_create()` call (see
+"`p-kernel.cpp` -- `kernel_main()` task-creation race" -- the same
+runqueue-push race `kernel_main()`'s own direct `task_create()` calls
+needed guarding against). `docs/TODO.md` had already flagged this exact
+gap ("`sched_lock()`/`sched_unlock()` still `cli`-based ... would need
+the same spinlock treatment if that ever changes") -- "that" changing is
+exactly what launching an ELF from ring-1 Wingman does.
+
+Fixed differently from the spinlock treatment `malloc`/`stdio`/`vfs`/
+`ramfs` got, though: `g_sched_lock` is a **nesting counter**, not a
+mutex -- callers don't block waiting on each other (multiple
+`task_create()` calls in a row from the same context nest fine), they
+just need the increment/decrement itself to not be torn by a timer tick
+landing mid-update. That's a plain atomic-read-modify-write problem, not
+a mutual-exclusion one, so a real spinlock (acquire-blocks-until-released)
+would be the wrong shape entirely -- and actively wrong, since callers
+nest `sched_lock()` calls from the same context (e.g. multiple
+`task_create()` calls in a row) and expect that to work, exactly the
+re-entrancy a spinlock explicitly forbids. Used the same lock-prefixed
+compiler builtins
+`mods/dev/spinlock.h` is built on directly instead: `sched_lock()` is now
+`__sync_fetch_and_add(&g_sched_lock, 1)`; `sched_unlock()` is a
+compare-and-swap retry loop that decrements only if the counter is
+nonzero (preserving the original "never go negative on an unbalanced
+call" guard, which an unconditional atomic decrement would have lost).
+Both legal at any CPL, no `cli` involved.
+
+Boot-verified by reproducing the exact originally-reported scenario:
+double-clicked `main.elf` in Explorer (running on the ring-1 input-worker
+task), typed "bob" at its `sys_read`-blocking prompt. Previously: `#GP`
+fault partway through `elf_load_stage1()`'s first debug log line. After
+bug 1's fix: got further (that debug line printed correctly via
+`sys_write`), but a *new* `#GP` inside `elf_spawn()`'s `sched_lock()`
+call. After bug 2's fix: the ELF ran to completion end-to-end -- prompt
+printed, "bob" echoed back, zero faults anywhere in the boot log. Also
+re-confirmed zero regression in the rest of Wingman (desktop screenshot
+unchanged) and in the earlier Phase-0-part-2 concurrency fixes (all of
+which touch adjacent code in `tasking.cpp`/`syscall.cpp`).
