@@ -5167,3 +5167,356 @@ left-justify, and a mixed `%c%s%%` format string -- all passed. Also
 re-confirmed the real `%d`/`%d.%d.%d.%d` call sites already in the
 codebase still render correctly (Explorer's "Page 1/1" screenshot-verified
 unchanged) -- zero regression.
+
+## `mods/std/stdlib.cpp` -- split_block()'s free-list splice
+
+Found via a requested code review of the allocator (see `docs/TODO.md`
+for the original writeup, since superseded by this fix): `realloc()`'s
+shrink path called `split_block(block, size)` to trim the block down, but
+never linked the leftover remainder back into `free_list` -- a silent
+memory leak on every shrinking `realloc()` call. `malloc()`'s own use of
+`split_block()` didn't have this bug, but only because of an implicit,
+easy-to-miss contract: the old `split_block()` set `block->next =
+new_block` and left it to the caller to notice that `block->next` now
+meant "the remainder" and splice it into `free_list` -- `malloc()`'s
+following "remove block from free list" step happened to do exactly that
+(relinking `free_list`/`prev_block->next` to `block->next`, i.e. the
+remainder) as a side effect of code that looks like it's just doing
+`block` removal. `realloc()`'s shrink path never had an equivalent step,
+since its `block` isn't in `free_list` to begin with (it's a live
+allocation) -- so the remainder went nowhere.
+
+Fixed by moving the splice into `split_block()` itself, removing the
+implicit contract instead of trying to satisfy it correctly a second
+time: `split_block()` now pushes the remainder onto `free_list` directly.
+This changes its contract to "caller must have already removed `block`
+from `free_list` (or it was never in there to begin with)" -- which
+`malloc()` now does explicitly *before* calling `split_block()` (reordered
+from after), and which `realloc()`'s shrink path already satisfies for
+free, since a live allocation was never in `free_list`. `realloc()`'s
+shrink path now just needs `g_malloc_lock` held around the call, since
+`split_block()` touches `free_list` directly where it previously didn't.
+
+Boot-verified via a throwaway regression test (since removed): recorded
+`get_kmalloc_free_bytes()`, `malloc(256)`, `realloc()`'d down to 32,
+recorded free bytes again. Only ~48 bytes (the final block plus its
+header) were missing from the free list -- not the ~264 bytes the old bug
+would have silently dropped. Re-confirmed zero regression in the rest of
+the allocator (Wingman desktop screenshot unchanged) since `malloc()`'s
+split path, the one other `split_block()` caller, moved but didn't
+change behavior.
+
+## `mods/std/stdlib.cpp` -- calloc() overflow check
+
+Another finding from the same requested allocator review: `calloc(nmemb,
+size)` computed `size_t total_size = nmemb * size;` with no overflow
+check -- classic CWE-190. If the multiplication wraps (both args are
+caller-controlled, and any 32-bit-`size_t` build has plenty of room to
+overflow with two individually-reasonable-looking values), `malloc()`
+receives a small `total_size`, hands back a small allocation, and the
+caller -- believing it got `nmemb * size` usable bytes because that's
+what it asked for -- writes past the end of it on the very first use.
+This exact bug class is why glibc/musl/etc. specifically hardened
+`calloc()` separately from `malloc()`.
+
+Fixed with the standard division-based guard: `if (nmemb != 0 && size >
+(size_t)-1 / nmemb) return NULL;` before the multiply. Division can't
+itself overflow (`a/b` never exceeds `a`), so this is safe to compute
+unconditionally once `nmemb != 0` is confirmed (guarding the division
+itself against a divide-by-zero for `nmemb == 0`, which is a legal
+`calloc()` call -- most implementations return either `NULL` or a
+minimal valid pointer for it; this one takes the `total_size == 0` path
+through the existing `malloc(0)` behavior, unchanged from before).
+
+Boot-verified via a throwaway regression test (since removed): a normal
+`calloc(4, 16)` still succeeds; `calloc(0x10000, 0x10001)` (whose product
+exceeds `UINT32_MAX`) is correctly rejected with `NULL` rather than
+silently wrapping into a tiny allocation; `calloc(0, 16)` doesn't
+divide-by-zero. Zero regression in the rest of the allocator (Wingman
+desktop screenshot unchanged).
+
+## `mods/std/stdlib.cpp` -- free-list coalescing
+
+The last, structurally biggest finding from the same requested allocator
+review: `free()` just pushed the freed block onto the head of `free_list`
+-- it never checked whether the block immediately before or after it in
+`memory_pool` was also free, and never merged them. Combined with the
+free list having no address order (LIFO push order instead), there was no
+way to even *find* a physical neighbor to merge with, short of adding
+boundary tags or sorting the list. For an allocator used as pervasively as
+this one (`malloc`/`free`/`new`/`delete` throughout Wingman), that means
+the pool fragments into unusable slivers over a long uptime even when
+total free memory is fine -- lots of small free blocks scattered around
+that individually can never satisfy a bigger request again, even though
+merging any of them back together would.
+
+Fixed with the standard textbook technique for a singly-linked free list
+(the same one K&R's own `malloc()` uses): keep `free_list` sorted in
+**address order**, and merge on insertion. New `static void
+free_list_insert(block_t *block)` walks the list to find the two existing
+free-list neighbors `block` belongs between, then:
+
+1. If the physical predecessor's end (`prev + sizeof(block_t) +
+   prev->size`) exactly equals `block`'s start, merge into `prev` instead
+   of inserting a new node (`prev->size += sizeof(block_t) +
+   block->size`), and continue using the merged block for step 2.
+2. If that (possibly-merged) block's end exactly equals the successor's
+   start, merge the successor in too (`block->size += sizeof(block_t) +
+   next->size; block->next = next->next`).
+
+This handles the 3-way case (freeing a block sandwiched between two
+already-free neighbors merges all three into one) in the same pass, since
+step 2 re-checks adjacency against whatever `block` became after step 1.
+`free()` now just calls `free_list_insert()` directly instead of pushing
+to the head. `split_block()`'s leftover-remainder insertion (from the
+`realloc()`-leak fix above) goes through the same function -- important
+because a remainder trimmed off one free block can itself be physically
+adjacent to a *different* already-free block right after it (e.g.
+splitting part of block A off when A sits right before free block B), and
+without going through `free_list_insert()` that adjacency would never get
+merged, silently reintroducing the exact fragmentation problem this fix
+exists to solve.
+
+Trade-off, stated plainly: this makes `free()` (and the remainder-insert
+path inside `split_block()`) O(n) in the number of free blocks, since
+finding the sorted insertion point requires a walk, versus the previous
+O(1) head-push. `malloc()`'s search loop is unchanged (still first-fit,
+still just walks `free_list` node by node) -- the only difference is it
+now walks in address order rather than free-order, which is also a
+recognized fragmentation improvement over LIFO-order first-fit, not a
+regression. For a hobby kernel's allocation volume this is a completely
+standard, appropriate trade-off -- the same one K&R's example allocator
+makes.
+
+Boot-verified via a throwaway regression test (since removed): allocated
+a run of same-size blocks, scanned for any three that happened to land
+physically contiguous (necessary because by this point in boot several
+earlier temp buffers had already been freed, leaving scattered reusable
+free blocks -- an earlier, naive version of this test wrongly assumed the
+*first* three consecutively-malloc'd blocks would be contiguous and
+reported a false "FAIL" for that reason, not an actual coalescing bug),
+freed them out of order (`a`, then `c`, then `b`, exercising the 3-way
+merge), then requested a size bigger than any single original block but
+within the merged combined size. It came back at exactly `a`'s original
+address -- direct proof the three separate frees produced one real merged
+block, not three surviving slivers. Zero regression in the rest of the
+allocator (Wingman desktop screenshot unchanged).
+
+## `mods/std/stdlib.cpp` -- malloc() size-overflow guard
+
+A minor finding from the same requested allocator review: `malloc()`'s
+split-vs-no-split check (`block->size > size + sizeof(block_t)`) and
+`split_block()`'s own arithmetic (`sizeof(block_t) + size`) both compute
+`size + sizeof(block_t)` without checking for overflow. For a `size`
+within `sizeof(block_t)` of `SIZE_MAX`, that wraps -- an oversized request
+could misjudge the split condition and, worse, feed a wrapped value into
+`split_block()`'s pointer arithmetic. Low real-world risk today (every
+call site in this codebase passes a small constant or otherwise bounded
+size), but a kernel allocator shouldn't rely on that staying true forever,
+particularly if a syscall path ever forwards a caller-controlled size
+straight into `malloc()` without its own bound.
+
+Fixed with a single guard at the top of `malloc()`: `if (size >
+(size_t)-1 - sizeof(block_t)) return NULL;`. Rejecting up front (before
+the lock, before the free-list walk) means every downstream arithmetic
+use of `size` -- both in `malloc()`'s own split check and inside
+`split_block()` -- is safe from this wrap by construction, rather than
+needing its own separate guard. `calloc()`'s existing overflow check
+(this session's earlier fix) already protects the `nmemb * size`
+multiplication before it ever reaches `malloc()`, so this closes the
+remaining gap one level down.
+
+Boot-verified via a throwaway regression test (since removed):
+`malloc((size_t)-4)` (within `sizeof(block_t)` of `SIZE_MAX`) is correctly
+rejected with `NULL`; a normal `malloc(128)` still succeeds. Zero
+regression in the rest of the allocator (Wingman desktop screenshot
+unchanged).
+
+## `mods/std/stdlib.cpp` -- double-free detection
+
+Found doing a follow-up review of the allocator after the coalescing fix
+landed: double-freeing the same pointer was already a latent bug (two
+live allocations silently aliasing the same memory), but coalescing made
+it concretely worse. Traced through by hand: free a block once, it merges
+back into a neighbor (or becomes a standalone free node) as normal.
+Free the *same pointer* again -- `free_list_insert()` has no way to know
+this address is already tracked in `free_list`, walks to find where it
+"belongs," and in the simplest case (the sole free block, freed twice)
+ends up computing `block->next = next` where `block` and `next` are the
+exact same address -- a self-referential node. Every subsequent
+`free_list` walk (`get_kmalloc_free_bytes()`, `malloc()`'s search,
+another `free()`) then loops forever on that self-reference: a silent
+kernel hang with no crash and no diagnostic trail pointing at the cause.
+
+Fixed with a per-block `in_use` flag on `block_t`, the standard cheap
+guard for exactly this: `initialize_memory_pool()` sets it `false` on the
+initial block; `malloc()` sets `block->in_use = true` right before
+returning (after any split -- the split-off remainder gets `false` via
+`free_list_insert()`, covered below); `free_list_insert()` sets
+`block->in_use = false` as its very first action, before doing any of the
+address-order walk/merge logic (so both `free()`'s direct call and
+`split_block()`'s remainder-insertion path correctly mark their block
+free); `free()` checks `block->in_use` *before* calling
+`free_list_insert()` -- if already false, it's a double-free, and this
+logs `"kernel: panic: double free detected"` and calls the existing
+`abort()` (already `__attribute__((__noreturn__))`, halts via `hlt`) --
+consistent with how this codebase already treats other truly-fatal
+conditions, and it means the check has to run *before* `free_list_insert()`
+touches anything, since after that point `in_use` is unconditionally
+false and the list itself may already be corrupted.
+
+Deliberately scoped to just double-free detection, not full pointer
+validation -- a wild pointer that never came from this allocator (never
+malloc'd at all) is a separate, broader hardening gap (no bounds-check
+that a freed `ptr` falls within `memory_pool`) that this doesn't attempt
+to close.
+
+Boot-verified with two throwaway tests (since removed, run in separate
+boot images since the second one deliberately halts): a normal
+malloc/free/realloc/calloc cycle confirmed the new `in_use` field doesn't
+disturb legitimate use (including a full Wingman desktop
+screenshot-verified unchanged, since this touches every `malloc`/`free`
+call in the system); a dedicated `malloc()` + `free()` + `free()` (same
+pointer twice) confirmed the panic fires with the expected message and
+the boot log stops there -- no fall-through, no "Tasking Enabled!" line
+after it, proving it actually halts rather than continuing past a
+corrupted state.
+
+## Phase 0, part 2 -- the remaining concurrency-audit findings
+
+`docs/TODO.md`'s "Concurrency gaps beyond Phase 0" list (from the
+2026-07-07 full-codebase audit) had 6 items still open. Fixed all of
+them in one pass, same underlying technique throughout
+(`enter_critical()`/`exit_critical()` guarding whichever side runs in
+task/mainline context -- the IRQ side never needs a separate guard of its
+own, since every IRQ handler in this codebase runs under `IF=0` already,
+via a standard interrupt gate with no explicit `sti` anywhere in any of
+these specific call chains, so it can never itself be interrupted by
+another IRQ; `cli`-ing out on the mainline side is what excludes it from
+the shared-state window).
+
+**`mods/dev/syscall/syscall.cpp` -- `syscall_fd_table[]` locking.**
+`alloc_syscall_fd()` now claims the slot inside the same critical section
+as its scan (matching `stdio.cpp`'s `alloc_fd()` pattern); `sys_close()`
+claims (NULLs) the slot inside a critical section before calling
+`fclose()`, so two concurrent closes of the same fd can't both pass the
+null-check and both `fclose()` the same `FILE*`. Both bodies run at ring
+0 regardless of the caller's ring (every syscall traps through `int 0x80`
+first), so `enter_critical()` is legal here even though these are
+reachable from ring-3 tasks.
+
+**`mods/dev/syscall/syscall.cpp` -- stdin stack locking.** The keyboard-IRQ
+callback (`stdin_kb_callback`) reads/writes the same `stdin_stack`/
+`stdin_stack_depth` that `stdin_read_line()` (task context) pushes/pops --
+a keystroke landing mid-push (frame half-initialized) or mid-pop (depth
+decremented but the conditional `kb_remove_event()` not yet run) could
+observe torn state. Wrapped the push (frame setup + `stdin_stack_depth++`
++ conditional `kb_add_event()`) and the pop (`stdin_stack_depth--` +
+conditional `kb_remove_event()`) each in their own critical section --
+deliberately *not* spanning `task_block()` itself, since holding `cli`
+across a task switch would be unsafe.
+
+**`mods/dev/kb/kb.cpp` / `mods/dev/mouse/mouse.cpp` -- `mouse_add_event()`
+dedup gap.** `kb_add_event()` already checks for an already-registered
+callback before scanning for a free slot (fixed earlier this project, see
+"Characters repeat when typing into a running ELF program" in
+`docs/TODO.md`); `mouse_add_event()` had the identical gap, never fixed.
+Same one-line-loop fix, copied over.
+
+**`mods/dev/pci/drivers/rtl8139.cpp` -- `tx_current` locking.** Real
+tasking means two tasks can call `ethernet_send_packet()` "simultaneously"
+(one preempted mid-claim of a TX descriptor slot) -- both could read the
+same `NICDevice.tx_current`, claim the same slot, and stomp each other's
+transmit. `current_packet_ptr` (the RX-side field) turned out to have no
+live race at all on inspection -- it's written only by the RX IRQ handler,
+nowhere else touches it, so a single writer needs no guard. Fixed by
+having `RTL8139_SEND_PACKET()` claim-and-advance `tx_current` inside a
+critical section (capturing the claimed slot into a local before
+releasing it), then using that local for the rest of the function --
+deliberately *not* wrapping the hardware wait loop that follows, since it
+can genuinely take a while and `cli`-ing across it would block every
+other interrupt for that whole duration.
+
+**`mods/dev/net/arp.cpp` -- `arp_table[]` locking.** `handlePacket()` (RTL8139
+RX IRQ) and `lookupAdd()` (mainline, e.g. `ip.cpp` on ARP resolution) both
+wrote the same `arp_table[]`/`arp_table_curr`/`arp_table_size` with no
+guard -- a real, previously-flagged race (this exact hazard was already
+noted as a follow-up in the ring-1/spinlock work earlier this session).
+Factored the shared write sequence into a new `arp_table_insert()`
+(used by both `handlePacket()` and `lookupAdd()`, replacing their
+previously-duplicated logic), guarded with a critical section; `lookup()`'s
+read loop is guarded too, so it can't observe a torn entry mid-write.
+
+**`mods/dev/pit/pit.cpp` -- `timer_ticks` locking.** A `volatile uint64_t`
+incremented from IRQ0 isn't atomic to read on 32-bit x86 -- a reader
+preempted mid-read by the increment could see a torn value (e.g. old low
+dword + new high dword). The increment itself needs no guard (it
+completes as one indivisible unit from any other context's point of view,
+per the "IRQ already runs under IF=0" reasoning above) -- only reads need
+guarding. Added `get_timer_ticks()` (cli-guarded) and switched
+`timer_wait()` (`pit.cpp`), `clock()`/`unix_millis()` (`time.cpp`) to use
+it instead of reading `timer_ticks` directly.
+
+**Important exception, caught before it became a real regression:**
+`mods/core/wingman/manager.cpp`'s drag-throttle code also reads
+`timer_ticks` -- but it runs on Wingman's input-worker task, which is
+**ring 1**. `enter_critical()` is `cli`-based, illegal above ring 0 (the
+same class of bug this session's earlier ring-1 move had to fix
+throughout `malloc`/`stdio`/`vfs`/`ramfs`). Swapping this specific read to
+`get_timer_ticks()` would have reintroduced exactly that bug. Left as a
+direct, unguarded read instead -- the consequence of a torn read here is
+purely cosmetic (the drag-redraw throttle window is off by a tick or two,
+extremely rarely), not a correctness issue worth ring-1-safe
+synchronization for. Documented the reasoning at both the call site and
+on `get_timer_ticks()`'s own declaration, so a future caller doesn't
+reach for it from ring>0 code without realizing why that's unsafe.
+
+**`mods/dev/idt/isr.cpp` -- shared `itoa()` buffer reentrancy.** A fault
+landing while mainline code is mid-consumption of its own `itoa()` result
+(the shared static buffer in `mods/std/string.cpp`), where the fault
+handler *also* calls `itoa()` (as `print_stack_trace()` did, for the
+frame counter), would clobber that shared buffer out from under the
+interrupted code. This isn't an `enter_critical()`-shaped problem --
+critical sections can't protect code from being reentered by the very
+interrupt that's currently executing it, there's no "wait" that makes
+sense here. Fixed by not sharing the buffer at all: `frame` is always a
+single digit (0-7, the loop's own bound), so `print_stack_trace()` now
+formats it into a 2-byte local array instead of calling `itoa()` --
+matching this same function's existing `utoa32_hex()`, which already
+avoided the identical hazard for its hex output.
+
+**`mods/dev/idt/irq.cpp` -- `currentInterrupt`, reviewed, no change.**
+Flagged in the audit as an unguarded IRQ-context write, but genuinely has
+no live hazard: single writer (only this one call site, always from IRQ
+context), and nothing anywhere in the tree reads it yet. A guard here
+would protect a reader that doesn't exist. Left as-is with a comment
+explaining the verdict, rather than adding speculative protection --
+matches this codebase's established practice elsewhere (e.g.
+`sched_lock()` was left `cli`-based rather than converted to a spinlock,
+since nothing calls it from ring>0 code today either).
+
+**A real, pre-existing, unrelated bug found while boot-testing this
+batch**: launching `main.elf` from Explorer (double-click) triggers a
+`#GP` fault inside `elf_load_stage1()`'s `printf_serial()` debug logging
+-- it calls `write_serial()` -> raw `inb()`/`outb()` port I/O directly,
+which is illegal above ring 0. `elf_load_file()`/`elf_load_stage1()` run
+synchronously on whatever task handles the click (the ring-1
+input-worker task) *before* `elf_spawn()` ever creates the new ring-3
+task -- so this loading/relocation code has been running at ring 1 (and
+thus illegally hitting raw port I/O) ever since Wingman moved to ring 1
+earlier this session, just never exercised by a boot test until now.
+Confirmed via `git status` that neither `elf.cpp` nor `serial.cpp` were
+touched by this session's work before today -- genuinely pre-existing,
+not something introduced by this batch. Not fixed here (out of scope for
+this concurrency pass); flagged in `docs/TODO.md`. Verification for this
+batch's actual stdin/fd-table changes was done via a throwaway task
+calling `sys_open`/`sys_close`/`sys_read` directly through `syscall()`
+instead of through the broken ELF path -- see the boot-test note below.
+
+Boot-verified: full clean boot with zero regressions (screenshot-confirmed
+desktop, including dragging a window around, which exercises
+`manager.cpp`'s now-reviewed ring-1 timer read path); a throwaway test
+task (since removed) confirmed `sys_open("/test.txt")`/`sys_close()`
+succeed correctly and `sys_read(fd=0)` blocks on real typed keyboard input
+("bob" in, "bob" back out, no corruption) under the new stdin-stack
+locking.

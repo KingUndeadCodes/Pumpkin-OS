@@ -20,7 +20,7 @@ One More Thing: This is REAL C++ code... oh no.
 // clock_t is elapsed time, not time-of-day, so this is ticks (== ms, at
 // pit_init's recommended 1000Hz) since boot, matching CLOCKS_PER_SEC.
 clock_t clock(void) {
-	return (clock_t)timer_ticks;
+	return (clock_t)get_timer_ticks();
 }
 
 // Builds a struct tm from the current CMOS RTC reading and folds it through
@@ -50,13 +50,14 @@ static bool     millis_ref_valid = false;
 #define MILLIS_RESYNC_INTERVAL_MS 60000 // resync roughly once a minute
 
 uint64_t unix_millis(void) {
-	if (!millis_ref_valid || (timer_ticks - millis_ref_ticks) >= MILLIS_RESYNC_INTERVAL_MS) {
+	uint64_t now = get_timer_ticks();
+	if (!millis_ref_valid || (now - millis_ref_ticks) >= MILLIS_RESYNC_INTERVAL_MS) {
 		millis_ref_unix_seconds = time(NULL);
-		millis_ref_ticks = timer_ticks;
+		millis_ref_ticks = now;
 		millis_ref_valid = true;
 	}
 
-	return (uint64_t)millis_ref_unix_seconds * 1000ULL + (timer_ticks - millis_ref_ticks);
+	return (uint64_t)millis_ref_unix_seconds * 1000ULL + (now - millis_ref_ticks);
 }
 
 void civil_from_days(time_t days_since_epoch, int *year, unsigned int *month, unsigned int *day) {

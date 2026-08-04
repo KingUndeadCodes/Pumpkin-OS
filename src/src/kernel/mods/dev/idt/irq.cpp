@@ -131,6 +131,13 @@ extern "C" uint32_t* _irq_handler(struct regs *r) {
     outb(0x20, 0x20);
 
     if (irq_valid(irq)) {
+        // Reviewed as part of the Phase-0-part-2 concurrency pass (see
+        // docs/TODO.md) -- flagged as "unguarded global write" but
+        // deliberately left as-is: this write only ever happens here
+        // (single writer, IRQ context), and nothing anywhere in the tree
+        // reads currentInterrupt today. A guard here would protect against
+        // a reader that doesn't exist yet; add one alongside whatever
+        // first reads this, not speculatively now.
         currentInterrupt = irq;
 
         for (int i = 0; i < IRQ_MAX_HANDLERS; i++) {

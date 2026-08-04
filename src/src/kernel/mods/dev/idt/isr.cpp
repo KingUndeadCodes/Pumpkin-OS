@@ -144,8 +144,17 @@ namespace FaultHandler {
             unsigned int* frame_ptr = (unsigned int*)ebp;
             unsigned int return_addr = frame_ptr[1];
             unsigned int next_ebp = frame_ptr[0];
+            // Deliberately not the shared itoa() (mods/std/string.cpp) --
+            // see docs/DOCS.md ("mods/dev/idt/isr.cpp" section). A fault
+            // landing while mainline code is mid-consumption of *its own*
+            // itoa() result would have this handler clobber that shared
+            // static buffer out from under it. frame is always a single
+            // digit (0-7, the loop bound above), so this needs no buffer
+            // at all -- matches this function's existing utoa32_hex(),
+            // which already avoids the same hazard for the hex output.
+            char frame_digit[2] = { (char)('0' + frame), '\0' };
             serial_write_string("  #", false, NONE);
-            serial_write_string(itoa(frame, 10), false, NONE);
+            serial_write_string(frame_digit, false, NONE);
             serial_write_string(" ", false, NONE);
             serial_write_string(utoa32_hex(return_addr, buf), false, NONE);
             serial_write_string("\n", false, NONE);

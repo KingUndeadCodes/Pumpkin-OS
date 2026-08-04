@@ -10,6 +10,7 @@
 #include "../chorus/chorus.h"
 #include "../chorus/wav.h"
 #include "../chorus/mp3.h"
+#include "../port.cpp"
 
 #define SYSCALL_COUNT (sizeof(syscall_table) / sizeof(syscall_fn))
 #define MAX_SYSCALL_FDS 16
@@ -20,13 +21,24 @@ typedef uint32_t syscall_t;
 // fd 0 = stdin (keyboard), fd 1/2 = stdout/stderr (serial), fd >= 3 = real VFS files
 static FILE* syscall_fd_table[MAX_SYSCALL_FDS];
 
+// See docs/DOCS.md ("mods/dev/syscall/syscall.cpp -- syscall_fd_table()
+// locking"). These bodies run at ring 0 regardless of the caller's ring
+// (every syscall traps through int 0x80 first), so a cli-based critical
+// section is legal here -- and needed, since real tasking means two tasks
+// can genuinely call sys_open()/sys_close() "simultaneously" (one
+// preempted mid-scan), which could otherwise hand out the same fd slot to
+// both. Claims the slot inside the same critical section as the scan that
+// found it, same pattern as stdio.cpp's alloc_fd().
 static int alloc_syscall_fd(FILE* f) {
+    unsigned long flags = enter_critical();
     for (int i = 3; i < MAX_SYSCALL_FDS; i++) {
         if (!syscall_fd_table[i]) {
             syscall_fd_table[i] = f;
+            exit_critical(flags);
             return i;
         }
     }
+    exit_critical(flags);
     return -1;
 }
 
@@ -100,9 +112,23 @@ static void stdin_kb_callback(char key, bool shift, bool meta, unsigned char sca
     }
 }
 
+// See docs/DOCS.md ("mods/dev/syscall/syscall.cpp -- stdin stack locking").
+// stdin_kb_callback() (above) runs from the keyboard IRQ, which pushes/pops
+// against this same stack's bookkeeping (stdin_stack_depth, the frame
+// contents) from task context with interrupts on -- a keystroke landing
+// mid-push/pop here could see a half-initialized frame or a stale depth.
+// The IRQ side needs no separate guard: it runs under IF=0 already (a
+// standard interrupt gate, no explicit sti anywhere in this call chain), so
+// it can't itself be interrupted by another IRQ -- cli-ing out here on the
+// task side is what excludes it from these specific windows.
 static uint32_t stdin_read_line(char* buf, uint32_t size) {
     if (size == 0) return 0;
-    if (stdin_stack_depth >= MAX_STDIN_DEPTH) return 0;
+
+    unsigned long flags = enter_critical();
+    if (stdin_stack_depth >= MAX_STDIN_DEPTH) {
+        exit_critical(flags);
+        return 0;
+    }
 
     StdinFrame* frame = &stdin_stack[stdin_stack_depth];
     frame->buf = buf;
@@ -118,6 +144,7 @@ static uint32_t stdin_read_line(char* buf, uint32_t size) {
     if (stdin_stack_depth == 1) {
         stdin_kb_event_id = kb_add_event(stdin_kb_callback);
     }
+    exit_critical(flags);
 
     // task_block() yields to another READY task (real concurrency) instead
     // of hlt-spinning until any interrupt fires, and only returns once
@@ -126,13 +153,17 @@ static uint32_t stdin_read_line(char* buf, uint32_t size) {
     // the top frame ever receives '\n', so only the top frame's task can
     // ever be woken -- we're guaranteed to still be on top when this
     // returns, since nothing pushed after us could have completed first.
+    // Must run outside the critical section above -- it yields to another
+    // task, which cli held across a task switch would never allow safely.
     task_block();
 
+    flags = enter_critical();
     stdin_stack_depth--;
     if (stdin_stack_depth == 0) {
         kb_remove_event(stdin_kb_event_id);
         stdin_kb_event_id = -1;
     }
+    exit_critical(flags);
 
     buf[frame->pos] = '\0';
     return frame->pos;
@@ -161,9 +192,17 @@ syscall_t sys_write(uint32_t fd, uint32_t buf, uint32_t size, uint32_t, uint32_t
 }
 
 syscall_t sys_close(uint32_t fd, uint32_t, uint32_t, uint32_t, uint32_t) {
-    if (fd >= MAX_SYSCALL_FDS || !syscall_fd_table[fd]) return (uint32_t)-1;
-    fclose(syscall_fd_table[fd]);
-    syscall_fd_table[fd] = NULL;
+    if (fd >= MAX_SYSCALL_FDS) return (uint32_t)-1;
+    // Claim (NULL out) the slot inside the critical section, same idea as
+    // alloc_syscall_fd() -- otherwise two concurrent sys_close() calls on
+    // the same fd could both pass the null-check before either clears it
+    // and both fclose() the same FILE*.
+    unsigned long flags = enter_critical();
+    FILE* f = syscall_fd_table[fd];
+    if (f) syscall_fd_table[fd] = NULL;
+    exit_critical(flags);
+    if (!f) return (uint32_t)-1;
+    fclose(f);
     return 0;
 }
 

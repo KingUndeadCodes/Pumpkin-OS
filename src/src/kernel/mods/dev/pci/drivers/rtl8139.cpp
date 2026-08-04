@@ -143,21 +143,34 @@ void RTL8139_SEND_PACKET(void* data, uint32_t len) {
     // caller (ethernet_send_packet(), below) always passes a stable
     // tx_frame_pool buffer rather than a transient one, DMA can read
     // straight from `data` -- no local copy needed.
-    outl(NICDevice.ioaddr + TSAD_array[NICDevice.tx_current], (uint32_t)data);
+
+    // See docs/DOCS.md ("mods/dev/pci/drivers/rtl8139.cpp -- tx_current
+    // locking"). Real tasking means two tasks can call ethernet_send_packet()
+    // "simultaneously" (one preempted mid-claim) -- without this, both could
+    // read the same tx_current, claim the same descriptor slot, and stomp
+    // each other's transmit. Claim-and-advance is the only part guarded;
+    // the actual hardware wait loop below stays outside the critical
+    // section since it can genuinely take a while and cli-ing across it
+    // would block every other interrupt for that whole duration.
+    unsigned long flags = enter_critical();
+    uint32_t slot = NICDevice.tx_current;
+    NICDevice.tx_current = (slot + 1 > 3) ? 0 : slot + 1;
+    exit_critical(flags);
+
+    outl(NICDevice.ioaddr + TSAD_array[slot], (uint32_t)data);
     uint32_t status = 0;
     status |= len & 0x1FFFF;
     status |= 0 << 13;
-    outl(NICDevice.ioaddr + TSD_array[NICDevice.tx_current++], status);
-    uint32_t transmit_ok = inl(NICDevice.ioaddr + TSD_array[NICDevice.tx_current - 1]);
+    outl(NICDevice.ioaddr + TSD_array[slot], status);
+    uint32_t transmit_ok = inl(NICDevice.ioaddr + TSD_array[slot]);
     // See docs/DOCS.md ("mods/dev/pci/drivers/rtl8139.cpp" section) for the
     // precedence fix here and why the log call moved outside the loop body.
     if ((transmit_ok & (1 << 15)) == 0) {
         Logging::log("[RTL8139] Waiting for transmit_ok ...\n");
     }
     while ((transmit_ok & (1 << 15)) == 0) {
-        transmit_ok = inl(NICDevice.ioaddr + TSD_array[NICDevice.tx_current - 1]);
+        transmit_ok = inl(NICDevice.ioaddr + TSD_array[slot]);
     }
-    if(NICDevice.tx_current > 3) NICDevice.tx_current = 0;
 }
 
 void RTL8139_HANDLER(struct regs* r) {

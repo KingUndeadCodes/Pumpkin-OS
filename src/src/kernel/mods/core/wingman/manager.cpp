@@ -374,6 +374,14 @@ bool WindowManager::handleMouseEvent(int x, int y, int dx, int dy, unsigned char
                 dragged->offsetY = newY;
                 // See docs/DOCS.md ("mods/core/wingman/wingman.cpp — window
                 // dragging") for why the redraw itself is throttled here.
+                // Deliberately NOT get_timer_ticks() -- this runs on the
+                // ring-1 input-worker task, and that accessor is cli-based
+                // (illegal above ring 0). A torn read here only means the
+                // throttle window is off by a tick or two on rare occasions
+                // -- purely cosmetic redraw-timing jitter, not a
+                // correctness issue worth ring-1-safe synchronization for.
+                // See docs/DOCS.md ("mods/dev/pit/pit.cpp — timer_ticks
+                // locking").
                 uint64_t now = timer_ticks;
                 if (now - this->lastDragRedrawMs >= WINGMAN_DRAG_REDRAW_INTERVAL_MS) {
                     this->lastDragRedrawMs = now;

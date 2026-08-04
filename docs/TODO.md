@@ -80,6 +80,114 @@ code can't execute `cli` at all).
 
 ---
 
+## double-free detection — DONE
+
+A follow-up finding after the free-list coalescing fix above shipped:
+double-freeing a pointer was already a latent bug (two live allocations
+silently aliasing the same memory), but coalescing made it concretely
+worse — traced through by hand, the simplest case (the sole free block,
+freed twice) produces a self-referential `free_list` node, which then
+hangs the kernel forever on the very next list walk (`malloc()`,
+`get_kmalloc_free_bytes()`, or another `free()`) with no crash and no
+diagnostic trail. Fixed with a per-block `in_use` flag: `malloc()` sets it
+true before returning, `free_list_insert()` sets it false as its first
+action (covering both `free()`'s direct path and `split_block()`'s
+remainder-insertion path), and `free()` checks it *before* calling
+`free_list_insert()` — a double-free now logs `"kernel: panic: double
+free detected"` and calls the existing `abort()` (halts via `hlt`) rather
+than corrupting the list. See `docs/DOCS.md` ("mods/std/stdlib.cpp —
+double-free detection") for the full writeup, including the hand-traced
+self-referential-node mechanism. Deliberately scoped to double-free only —
+a wild pointer that was never malloc'd at all (no bounds-check against
+`memory_pool`) is a separate, still-open hardening gap. Boot-verified with
+two throwaway tests in separate boot images (since the double-free one
+deliberately halts): a normal malloc/free/realloc/calloc cycle plus a full
+Wingman desktop screenshot confirmed zero regression from the new field;
+a dedicated double-free confirmed the panic fires and the boot log stops
+there, not falling through.
+
+---
+
+## malloc() size-overflow guard — DONE
+
+A minor finding from the same requested allocator review: `malloc()`'s
+split check and `split_block()`'s own arithmetic both compute `size +
+sizeof(block_t)` with no overflow check — for a `size` within
+`sizeof(block_t)` of `SIZE_MAX` that wraps, which could misjudge the
+split condition and feed a wrapped value into `split_block()`'s pointer
+arithmetic. Low real-world risk today (every call site passes a small
+constant/bounded size), but not something to rely on staying true if a
+syscall path ever forwards a caller-controlled size straight into
+`malloc()`. Fixed with a single guard at the top of `malloc()` (`if (size
+> (size_t)-1 - sizeof(block_t)) return NULL;`), rejecting up front so
+every downstream arithmetic use of `size` is safe by construction. See
+`docs/DOCS.md` ("mods/std/stdlib.cpp — malloc() size-overflow guard") for
+the full writeup. Boot-verified via a throwaway regression test (since
+removed): a near-`SIZE_MAX` request is correctly rejected with `NULL`,
+normal `malloc()` still works. Zero regression elsewhere in the allocator.
+
+---
+
+## free-list coalescing — DONE
+
+The biggest structural gap found via the same requested allocator review:
+`free()` just pushed onto the head of `free_list` with no address order
+and no check for physically-adjacent free neighbors, so the pool
+fragmented into unusable slivers over a long uptime even with plenty of
+total free memory — a real problem for an allocator this pervasively used
+(`malloc`/`free`/`new`/`delete` throughout Wingman). Fixed with the
+standard technique for a singly-linked free list (same as K&R's own
+`malloc()`): keep `free_list` address-sorted, and merge with the physical
+predecessor and/or successor on insertion (`free_list_insert()`, used by
+both `free()` and `split_block()`'s remainder-insertion, handling the
+3-way sandwiched-free-neighbors case in one pass). See `docs/DOCS.md`
+("mods/std/stdlib.cpp — free-list coalescing") for the full design
+writeup, including the `free()`/`split_block()` O(n) trade-off this
+requires (versus the old O(1) head-push) and why `malloc()`'s first-fit
+search needed zero logic changes despite the list's new ordering.
+Boot-verified via a throwaway regression test (since removed): freed
+three physically-adjacent blocks out of order, then confirmed a
+larger-than-any-single-block request came back at the exact original
+address of the first one — direct proof of a real 3-way merge, not
+surviving slivers. Zero regression elsewhere in the allocator.
+
+---
+
+## calloc() integer overflow — DONE
+
+`calloc(nmemb, size)` computed `nmemb * size` with no overflow check —
+classic CWE-190, found via the same requested allocator review as the
+`realloc()` leak above. A wrapped multiplication hands back a small
+allocation the caller believes is `nmemb * size` bytes, then overflows on
+the first write. Fixed with the standard division-based guard (`size >
+(size_t)-1 / nmemb`, division can't itself overflow) before the multiply.
+See `docs/DOCS.md` ("mods/std/stdlib.cpp — calloc() overflow check") for
+the full writeup. Boot-verified via a throwaway regression test (since
+removed): normal `calloc()` still works, an overflowing `nmemb * size`
+is correctly rejected with `NULL`, and `nmemb == 0` doesn't
+divide-by-zero. Zero regression elsewhere in the allocator.
+
+---
+
+## realloc() shrink leak — DONE
+
+`realloc()`'s shrink path used to call `split_block()` and never link the
+trimmed-off remainder back into `free_list` — a silent memory leak on
+every shrinking `realloc()` call, found via a requested code review of
+the allocator. Fixed by moving the free-list splice into `split_block()`
+itself (it now pushes the remainder onto `free_list` directly, rather
+than leaving that to the caller — the implicit contract that let this bug
+happen in the first place); `malloc()`'s use of `split_block()` was
+reordered to remove its block from `free_list` *before* calling it, to
+match the new contract. See `docs/DOCS.md` ("mods/std/stdlib.cpp --
+split_block()'s free-list splice") for the full writeup. Boot-verified via
+a throwaway regression test (since removed): shrinking a 256-byte block to
+32 bytes now leaves only ~48 bytes (the final block + its header) missing
+from `get_kmalloc_free_bytes()`, not the ~264 bytes the old bug silently
+dropped. Zero regression in the rest of the allocator.
+
+---
+
 ## sprintf()/itoa() standards fix — DONE
 
 `mods/std/string.cpp`'s `sprintf()` and `itoa()` are now a proper standard
@@ -484,36 +592,6 @@ All Phase 0 hardening items below are done.
 
 ## Miscellaneous — parked, revisit later
 
-### `realloc()` leaks memory on every shrink
-
-Found (2026-08-03) during a code review of `mods/std/stdlib.cpp`'s
-allocator, requested by the user, not tied to any active project.
-`realloc()`'s shrink path (`stdlib.cpp` — `if (size <= block->size)`)
-calls `split_block(block, size)` to trim the block down to the smaller
-requested size, then just returns `ptr`. `split_block()` creates the
-leftover remainder and stores it at `block->next`, but that only becomes
-live free-list data once the caller splices it into `free_list` —
-`malloc()` does this correctly right after its own `split_block()` call
-(the "remove from free list" step re-links `free_list`/`prev_block->next`
-to the remainder in the same motion). `realloc()`'s shrink path never
-performs that splice: the remainder is allocated, initialized, and then
-referenced by nothing — a silent memory leak on every single shrinking
-`realloc()` call, growing unboundedly over uptime with no way to reclaim
-it short of a reboot.
-
-Root cause is really `split_block()`'s calling contract: it half-completes
-a free-list splice and implicitly expects the caller to finish it, which
-is exactly the kind of contract that's easy to satisfy once (in `malloc()`)
-and forget the second time (in `realloc()`). Not fixed yet. Two ways to
-fix, either works: (a) have `realloc()`'s shrink path explicitly push the
-remainder (`block->next` after the `split_block()` call) onto `free_list`,
-matching what `malloc()` does; or (b) the more robust fix, change
-`split_block()` itself to splice the remainder into `free_list` as part of
-what it does, so this contract can't be gotten wrong by a future caller
-either. No coalescing exists in `free()` either (a separate, structural
-gap, not a bug), so nothing else in the allocator would silently absorb
-this leaked memory back in the meantime.
-
 ### `README.md` still says "Everything runs in ring 0"
 
 Flagged 2026-07-21 (user). `README.md:3` — "no ring 3. Everything runs in
@@ -694,11 +772,17 @@ ramfs/scheduler-lock work — just in places that pass didn't cover:
   `enter_critical()`/`exit_critical()` pair, matching `alloc_fd()`/
   `fclose()`'s existing style. See `docs/DOCS.md` ("`mods/std/stdio.cpp` —
   fseek()/fread()/fwrite() critical sections").
-- `mods/dev/syscall/syscall.cpp` — `syscall_fd_table[]` and the
+- ~~`mods/dev/syscall/syscall.cpp` — `syscall_fd_table[]` and the
   `stdin_buf_*`/`stdin_line_done` globals are touched by
   `sys_read`/`sys_write`/`sys_open`/`sys_close` *and* by a keyboard-IRQ
-  callback, unguarded.
-- `mods/dev/kb/kb.cpp` / `mods/dev/mouse/mouse.cpp` — the fixed callback
+  callback, unguarded.~~ — DONE. `alloc_syscall_fd()` claims the slot
+  inside the same critical section as its scan (matching `stdio.cpp`'s
+  `alloc_fd()`); `sys_close()` claims/NULLs the slot inside a critical
+  section before `fclose()`; the stdin stack's push (`stdin_read_line()`)
+  and pop, which race against the keyboard-IRQ callback, are each guarded
+  too (not spanning `task_block()` itself). See `docs/DOCS.md` ("Phase 0,
+  part 2").
+- ~~`mods/dev/kb/kb.cpp` / `mods/dev/mouse/mouse.cpp` — the fixed callback
   arrays are mutated by `kb_add_event`/`kb_remove_event` from mainline
   while iterated from IRQ context with no guard; `kb_remove_event`
   clearing `.callback`/`.id` non-atomically mid-iteration is a real race.
@@ -706,24 +790,56 @@ ramfs/scheduler-lock work — just in places that pass didn't cover:
   registered callback, unlike `irq_install_handler()` — is now fixed;
   see Miscellaneous, "Characters repeat when typing into a running ELF
   program". `mouse_add_event()` still has the identical dedup gap,
-  not yet fixed.)
-- `mods/dev/pci/drivers/rtl8139.cpp` (`NICDevice` fields) and
+  not yet fixed.)~~ — `mouse_add_event()`'s dedup gap is now DONE too
+  (same fix as `kb_add_event()`'s, copied over). The callback-array
+  iteration-vs-removal race itself is unchanged/still open — lower
+  priority, not part of this pass.
+- ~~`mods/dev/pci/drivers/rtl8139.cpp` (`NICDevice` fields) and
   `mods/dev/net/arp.cpp` (`arp_table`) — mainline TX vs. IRQ-driven
-  RX/ARP-handling race, structurally identical to the AC97 one.
-- `mods/dev/pit/pit.cpp` — `timer_ticks` is a `volatile uint64_t`
+  RX/ARP-handling race, structurally identical to the AC97 one.~~ — DONE.
+  `RTL8139_SEND_PACKET()` claims-and-advances `tx_current` inside a
+  critical section (the real hazard here turned out to be task-vs-task,
+  not IRQ-vs-mainline — `current_packet_ptr`, the RX-side field, has a
+  single writer and needed no guard at all). `arp.cpp`'s `handlePacket()`/
+  `lookupAdd()` now share a guarded `arp_table_insert()`; `lookup()`'s
+  read loop is guarded too. See `docs/DOCS.md` ("Phase 0, part 2").
+- ~~`mods/dev/pit/pit.cpp` — `timer_ticks` is a `volatile uint64_t`
   incremented from IRQ0; on 32-bit x86 that's two 32-bit operations, so a
-  tick landing mid-read/mid-increment can produce a torn 64-bit value.
-- `mods/std/string.cpp` `itoa()` — single `static char buf[32]`, called
+  tick landing mid-read/mid-increment can produce a torn 64-bit value.~~ —
+  DONE. New `get_timer_ticks()` (cli-guarded), used by `timer_wait()`/
+  `clock()`/`unix_millis()`. **Caught before it became a real regression**:
+  `mods/core/wingman/manager.cpp`'s drag-throttle read runs on the
+  ring-1 input-worker task, where the cli-based accessor is illegal —
+  left as a direct unguarded read there on purpose (torn-read consequence
+  is purely cosmetic). See `docs/DOCS.md` ("Phase 0, part 2").
+- ~~`mods/std/string.cpp` `itoa()` — single `static char buf[32]`, called
   from both normal logging code and ISR/panic-screen code. A fault
   interrupting a caller mid-consumption of its result, where the handler
-  itself calls `itoa()`, silently clobbers the buffer.
-- `mods/dev/idt/irq.cpp` — `currentInterrupt` global set from IRQ context
+  itself calls `itoa()`, silently clobbers the buffer.~~ — DONE. Not an
+  `enter_critical()` fix (can't guard code against being reentered by the
+  very interrupt currently executing it) — `isr.cpp`'s one call site
+  (`print_stack_trace()`'s frame counter, always a single digit) now
+  formats locally instead of sharing the buffer, matching that function's
+  existing `utoa32_hex()` helper.
+- ~~`mods/dev/idt/irq.cpp` — `currentInterrupt` global set from IRQ context
   with no guard; low risk today since no reader exists yet, but matches
-  the same hazard shape if one gets added later.
+  the same hazard shape if one gets added later.~~ — Reviewed, no change:
+  confirmed still a single writer with no reader anywhere in the tree.
+  Left as-is with a comment explaining the verdict rather than guarding a
+  reader that doesn't exist yet.
 
-Recommendation: treat as "Phase 0, part 2" — same fix
-(`enter_critical()`/`exit_critical()`), fold into Priority 2 whenever
-it's revisited.
+**New, unrelated bug found while boot-testing this batch**: launching
+`main.elf` from Explorer triggers a `#GP` fault — `elf_load_stage1()`'s
+`printf_serial()` debug logging does raw port I/O (`write_serial()` ->
+`inb`/`outb`), illegal above ring 0, and this loading code runs
+synchronously on whatever task handles the click (the ring-1 input-worker
+task) before `elf_spawn()` creates the new ring-3 task. Confirmed
+pre-existing via `git status` (neither `elf.cpp` nor `serial.cpp` were
+touched this session before now) — this has been broken since Wingman
+moved to ring 1 earlier this session, just never boot-tested via an
+actual ELF launch until now. Needs the same `wm_log()`-style syscall-based
+logging fix `wingman.cpp`/`explorer.cpp`/`widgetdemo.cpp` already got.
+Not fixed here — out of scope for this concurrency pass.
 
 #### GUI rendering performance
 

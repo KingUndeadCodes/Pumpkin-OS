@@ -17,6 +17,25 @@ arp_table_entry_t arp_table[512];
 int arp_table_size;
 int arp_table_curr;
 
+// See docs/DOCS.md ("mods/dev/net/arp.cpp -- arp_table locking"). Shared by
+// handlePacket() (RTL8139 RX IRQ context) and lookupAdd() (task/mainline
+// context, e.g. ip.cpp on ARP resolution) -- both write the same
+// arp_table[]/arp_table_curr/arp_table_size with no prior guard, a real,
+// pre-existing race between the two. handlePacket() runs under IF=0
+// already (a standard interrupt gate, no explicit sti in this call chain),
+// so it can't itself be interrupted by another IRQ -- cli-ing out here is
+// what excludes the mainline side from this same window, symmetric with
+// how the stdin-stack/keyboard-IRQ fix above works.
+static void arp_table_insert(const uint8_t* ip_addr, const uint8_t* mac_addr) {
+    unsigned long flags = enter_critical();
+    memcpy(&arp_table[arp_table_curr].ip_addr, ip_addr, 4);
+    memcpy(&arp_table[arp_table_curr].mac_addr, mac_addr, 6);
+    if (arp_table_size < 512) arp_table_size++;
+    arp_table_curr++;
+    if (arp_table_curr >= 512) arp_table_curr = 0; // wrap around
+    exit_critical(flags);
+}
+
 namespace AddressResolutionProtocol {
     void handlePacket(arp_packet_t * arp_packet, int len) {
         // Save the source hardware and protocol address fields
@@ -58,12 +77,7 @@ namespace AddressResolutionProtocol {
             default: break;
         }
         // Now, store the ip-mac address mapping relation
-        memcpy(&arp_table[arp_table_curr].ip_addr, dst_protocol_addr, 4);
-        memcpy(&arp_table[arp_table_curr].mac_addr, dst_hardware_addr, 6);
-        if(arp_table_size < 512) arp_table_size++;
-        arp_table_curr++;
-        // Wrap around
-        if(arp_table_curr >= 512) arp_table_curr = 0;
+        arp_table_insert(dst_protocol_addr, dst_hardware_addr);
     }
     void sendPacket(uint8_t* dst_hardware_addr, uint8_t* dst_protocol_addr) {
         arp_packet_t* arp_packet = (arp_packet_t*)arp_pool_alloc(sizeof(arp_packet_t));
@@ -89,21 +103,22 @@ namespace AddressResolutionProtocol {
     }
     int lookup(uint8_t * ret_hardware_addr, uint8_t * ip_addr) {
         uint32_t ip_entry = *((uint32_t*)(ip_addr));
+        // Guarded against handlePacket() (RX IRQ) writing a new entry
+        // mid-scan -- see arp_table_insert()'s comment above.
+        unsigned long flags = enter_critical();
+        int found = 0;
         for(int i = 0; i < 512; i++) {
             if(arp_table[i].ip_addr == ip_entry) {
                 memcpy(ret_hardware_addr, &arp_table[i].mac_addr, 6);
-                return 1;
+                found = 1;
+                break;
             }
         }
-        return 0;
+        exit_critical(flags);
+        return found;
     }
     void lookupAdd(uint8_t * ret_hardware_addr, uint8_t * ip_addr) {
-        memcpy(&arp_table[arp_table_curr].ip_addr, ip_addr, 4);
-        memcpy(&arp_table[arp_table_curr].mac_addr, ret_hardware_addr, 6);
-        if(arp_table_size < 512) arp_table_size++;
-        arp_table_curr++;
-        // Wrap around
-        if(arp_table_curr >= 512) arp_table_curr = 0;
+        arp_table_insert(ip_addr, ret_hardware_addr);
     }
     void initalize() {
         uint8_t broadcast_ip[4];

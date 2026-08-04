@@ -11,7 +11,17 @@ static unsigned char mouse_buttons = 0;
 static GlobalMouseCallbackEntry global_mouse_callbacks[MAX_MOUSE_CALLBACKS] = {0};
 static int next_mouse_global_id = 1;
 
+// See docs/DOCS.md ("mods/dev/kb/kb.cpp -- kb_add_event() dedup") -- same
+// gap existed here: no check for an already-registered callback before
+// this scans for a free slot, unlike irq_install_handler(). A repeat
+// mouse_add_event(same_callback) used to consume a second slot and get
+// invoked twice per event instead of being a no-op.
 int mouse_add_event(GlobalMouseCallback callback) {
+    for (int i = 0; i < MAX_MOUSE_CALLBACKS; i++) {
+        if (global_mouse_callbacks[i].callback == callback) {
+            return global_mouse_callbacks[i].id;
+        }
+    }
     for (int i = 0; i < MAX_MOUSE_CALLBACKS; i++) {
         if (global_mouse_callbacks[i].callback == NULL) {
             global_mouse_callbacks[i].callback = callback;

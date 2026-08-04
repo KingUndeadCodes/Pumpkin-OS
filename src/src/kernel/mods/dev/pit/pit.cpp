@@ -1,6 +1,21 @@
 #include "pit.h"
+#include "../port.cpp"
 
 volatile uint64_t timer_ticks = 0;
+
+// See docs/DOCS.md ("mods/dev/pit/pit.cpp -- timer_ticks locking"). The
+// increment in timer_handler() below never needs its own guard: it runs
+// entirely inside IRQ0 (interrupts off for the whole handler, no explicit
+// sti anywhere in this call chain), so it always completes as one
+// indivisible unit from any other context's point of view. Guarding the
+// read here is what actually matters -- it excludes IRQ0 from firing
+// mid-read, which is the only way a torn value could be observed.
+uint64_t get_timer_ticks(void) {
+    unsigned long flags = enter_critical();
+    uint64_t ticks = timer_ticks;
+    exit_critical(flags);
+    return ticks;
+}
 
 /* Handles the timer. In this case, it's very simple: We
 *  increment the 'timer_ticks' variable every time the
@@ -36,6 +51,6 @@ void TimerInit()
 void timer_wait(int ticks)
 {
     uint64_t eticks;
-    eticks = timer_ticks + ticks;
-    while(timer_ticks < eticks) asm("hlt");
+    eticks = get_timer_ticks() + ticks;
+    while(get_timer_ticks() < eticks) asm("hlt");
 }
