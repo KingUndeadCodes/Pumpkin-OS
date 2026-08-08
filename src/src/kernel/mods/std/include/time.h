@@ -43,6 +43,7 @@ struct timespec {
 clock_t clock(void);
 double difftime(time_t t1, time_t t2);
 struct tm *gmtime(const time_t *time);
+struct tm *gmtime_r(const time_t *time, struct tm *res);
 struct tm *localtime(const time_t *time);
 time_t mktime(struct tm *tm);
 size_t strftime(char *s, size_t max, const char *format, const struct tm *tm);
@@ -52,5 +53,9 @@ time_t time(time_t *tloc);
 // path) — backed by a periodically-resynced (unix_seconds, timer_ticks)
 // reference pair rather than reading the RTC every call.
 uint64_t unix_millis(void);
+
+// Same as unix_millis() but whole seconds, avoiding a 64-bit division (see
+// unix_millis()'s call site notes / docs/DOCS.md for why that matters here).
+time_t cached_unix_time(void);
 
 #endif

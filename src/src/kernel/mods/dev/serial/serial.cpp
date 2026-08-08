@@ -1,6 +1,7 @@
 #include "serial.h"
 #include "../port.cpp"
 #include "../cmos/cmos.h"
+#include "../../std/include/time.h"
 
 /*
 static int init_serial() {
@@ -43,20 +44,34 @@ void __serial_write_string(const char* string) {
     }
 }
 
+// See docs/DOCS.md ("mods/dev/serial/serial.cpp -- serial_write_time()
+// CMOS overhead") -- this used to call FetchCurrentCMOSTime() directly on
+// every single log line, which is a real hardware access (up to 16 CMOS
+// port I/O round trips, plus a busy-wait on the RTC's update-in-progress
+// flag). Called from inside IRQ handlers (RTL8139's per-packet logging,
+// AC97) on the hot path, that stalls the handler's own completion for no
+// reason -- the wall-clock time barely changes between one log line and
+// the next. unix_millis() already exists for exactly this: it caches a
+// (unix_seconds, timer_ticks) pair and only actually touches the CMOS once
+// a minute to resync, so this now hits real hardware at most once/minute
+// instead of once per log line, and the seconds-since-epoch -> y/m/d/h/m/s
+// breakdown is pure in-memory arithmetic (gmtime_r()) either way.
 void serial_write_time() {
-    CMOSTime T = FetchCurrentCMOSTime();
+    time_t secs = cached_unix_time();
+    struct tm tmv;
+    gmtime_r(&secs, &tmv);
     __serial_write_string("\033[1;33m");
-    __serial_write_string(itoa(T.century*100 + T.year, 10));
+    __serial_write_string(itoa(tmv.tm_year + 1900, 10));
     write_serial('-');
-     __serial_write_string(itoa(T.month, 10));
+     __serial_write_string(itoa(tmv.tm_mon + 1, 10));
     write_serial('-');
-    __serial_write_string(itoa(T.month_day, 10));
+    __serial_write_string(itoa(tmv.tm_mday, 10));
     write_serial(' ');
-    __serial_write_string(itoa(T.hours, 10));
+    __serial_write_string(itoa(tmv.tm_hour, 10));
     write_serial(':');
-    __serial_write_string(itoa(T.minutes, 10));
+    __serial_write_string(itoa(tmv.tm_min, 10));
     write_serial(':');
-    __serial_write_string(itoa(T.seconds, 10));
+    __serial_write_string(itoa(tmv.tm_sec, 10));
     __serial_write_string("\033[0m");
     write_serial(' ');
     return;

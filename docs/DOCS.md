@@ -5596,3 +5596,153 @@ printed, "bob" echoed back, zero faults anywhere in the boot log. Also
 re-confirmed zero regression in the rest of Wingman (desktop screenshot
 unchanged) and in the earlier Phase-0-part-2 concurrency fixes (all of
 which touch adjacent code in `tasking.cpp`/`syscall.cpp`).
+
+## `mods/dev/serial/serial.cpp` -- serial_write_time() CMOS overhead
+
+From the full-codebase audit's "Drivers/networking performance" list:
+`serial_write_time()` (prepended to nearly every log line) called
+`FetchCurrentCMOSTime()` directly, every single time. That's a real
+hardware access -- `cmos_read()` is two `outb`/`inb` round trips per
+register, times 8 registers, times 2 (the read-twice-and-compare
+torn-read guard `CMOSDataFetch()` already does), plus a busy-wait on the
+RTC's update-in-progress flag beforehand. Called from inside IRQ handlers
+on the hot path -- RTL8139's per-packet logging, AC97 -- that stalls the
+handler's own completion for a timestamp that barely changes between one
+log line and the next.
+
+`mods/std/time.cpp` already had exactly the right pattern for this,
+just not exposed for it: `unix_millis()` caches a `(unix_seconds,
+timer_ticks)` reference pair and only actually re-touches the CMOS once a
+minute to resync (`MILLIS_RESYNC_INTERVAL_MS`), with everything in
+between pure ticks-since-reference arithmetic. Tried reusing it directly
+(`unix_millis() / 1000`) first, but that's a `uint64_t` division -- on
+this 32-bit-x86 freestanding build (no libgcc linked in), that pulls in
+`__udivdi3`, which doesn't exist here, and the link failed
+(`undefined reference to '__udivdi3'`). Since a resync happens at most
+once/minute, the elapsed-ms value since the last resync is always well
+under 2^32, so added a second accessor, `cached_unix_time()`, using the
+same reference-pair caching as `unix_millis()` but narrowing the elapsed
+milliseconds to `uint32_t` *before* dividing by 1000 -- a plain 32-bit
+divide, no libgcc call needed. `serial_write_time()` now calls
+`cached_unix_time()` and breaks the result down via `gmtime_r()` (pure
+in-memory arithmetic, no I/O) instead of reading `CMOSTime` fields
+directly. The 6 `itoa()` calls stay -- their cost is a trivial integer
+division loop, nowhere near the CMOS access that was the actual problem.
+
+Also added a `gmtime_r()` prototype to `mods/std/include/time.h` -- it
+existed in `time.cpp` (used internally by `gmtime()`) but was never
+declared for other callers.
+
+Boot-verified: rebuilt and booted `image.bin`; the printed boot-log
+timestamp (`2026-8-4 6:14:3`, matching the host clock QEMU exposes via
+CMOS) came out correctly formatted, confirming the cached-seconds ->
+`gmtime_r()` -> `itoa()` chain works end-to-end. Full boot completed
+normally through "Tasking Enabled!", and a screenshot of the desktop
+(Explorer/Widget Demo/Information windows) was pixel-identical to before
+the change -- no regression from a fix that touches every single log
+line in the kernel.
+
+## `mods/dev/net/arp.cpp` -- arp_table dedup
+
+Also from the audit's networking-performance list: `arp_table_insert()`
+was append-only -- repeated traffic from a host already in the table
+(every ARP request/reply it sends, or every `lookupAdd()` call from
+`ip.cpp` on packet receipt) just consumed the next ring-buffer slot
+instead of refreshing the entry that host already had. Wastes the fixed
+512-entry capacity on duplicates of hosts already known, and leaves
+`lookup()`'s linear scan wading through stale copies.
+
+Fixed by having `arp_table_insert()` scan the populated portion of the
+table (`arp_table[0..arp_table_size)`) for a matching `ip_addr` first; if
+found, update that entry's `mac_addr` in place and return without
+touching `arp_table_curr`/`arp_table_size` at all. Only falls through to
+the original append-at-cursor-and-advance path for a genuinely new host.
+Still guarded by the same `enter_critical()`/`exit_critical()` span as
+before (see "arp_table locking" above) -- the scan-then-maybe-write needs
+to stay atomic against `handlePacket()`'s RX-IRQ-context calls just like
+the plain write did.
+
+Boot-verified via a throwaway test (since removed): called
+`AddressResolutionProtocol::lookupAdd()` twice with the same IP but two
+different MAC addresses. `arp_table_size` grew by exactly 1 after the
+first call and did not grow at all after the second (proving the second
+call updated in place rather than appending); a follow-up `lookup()` for
+that IP returned the *second* MAC, confirming the update actually took.
+Full boot/GUI regression check (see above) covers this file too, since
+it's linked into the same image.
+
+## `mods/std/string.cpp` -- strcmp() and memset()
+
+Last item from the audit's "Boot/memory performance" list: `strcmp()`
+ran `strlen()` on *both* arguments (two full scans) before comparing a
+single byte, then re-scanned via `strncmp(s1, s2, strlen(s1))` for a
+third pass -- for two long, mostly-equal strings (common in this
+codebase's VFS path lookups and ELF symbol-table search) that's 3 passes
+over the data where 1 suffices. It also had a real correctness bug on a
+length mismatch: it returned `s2 - s1`, a raw pointer difference with no
+defined relationship to the strings' contents (which buffer happens to
+sit at a lower address is essentially arbitrary), instead of a proper
+sign-of-difference comparison result. Rewritten as the standard single-pass
+form: walk both strings together while equal and non-NUL, then return
+the signed difference of the first mismatching byte pair (as
+`unsigned char`, matching typical libc `strcmp()` semantics).
+
+`memset()` was still the byte-at-a-time loop `memcpy()` already moved
+away from earlier this session (see "memcpy" above) -- given the same
+`rep stosl`-based treatment: broadcast the fill byte across a 32-bit
+word (`val * 0x01010101`), store it via `rep stosl` for the bulk of the
+buffer, then a trailing byte-at-a-time loop for the remainder (`count %
+4` bytes) that a whole-word store can't cover.
+
+Boot-verified: rebuilt and booted; full desktop screenshot (Explorer,
+Widget Demo, Information dialog, fonts, compositing) came out
+pixel-identical to before the change -- meaningful here specifically
+because `memset()`/`strcmp()` are both used pervasively (VFS, RAMFS,
+string handling throughout Wingman), so a subtle off-by-one in either
+rewrite would likely have shown up as visible corruption somewhere in
+that render. Also ran a dedicated throwaway test (since removed):
+`strcmp()` correctly reported equal, less-than, greater-than, and
+shorter-prefix-is-less cases; `memset()` on an intentionally
+non-word-aligned 37-byte buffer (exercising the trailing-byte path) came
+back with every byte set to the fill value.
+
+## `p-kernel.cpp` -- removed test_vfs_file_io()
+
+User feedback (2026-08-04): the serial boot log felt cluttered, in
+particular a stray "File contents: ..." dump that looked out of place.
+Traced to `test_vfs_file_io()`, a leftover early-development smoke test
+for the VFS/RAMFS `fopen`/`fwrite`/`fread`/`fclose` path: it wrote
+`TEST.TXT`'s content into `/test.txt`, read it back and printed it, then
+(via a `goto`) did the same read-and-print against `/kmsglog` -- which
+isn't test data, it's the real early-boot log-capture buffer
+(`Logging::log()`/`flush()`, `mods/dev/logging/logging.cpp`), so that
+second pass was dumping the entire early boot log back to serial a
+second time, truncated to 64 bytes (`malloc(64)` / `fread(...,64,...)`)
+-- exactly the garbled `"...Keyb}"`-cutoff text visible in earlier boot
+logs this session.
+
+While removing it, found the function was also carrying a real
+use-after-free: an in-progress, uncommitted edit had commented out
+`fp = fopen("/test.txt", "r");` (the second-open call) without adjusting
+anything downstream, so the code fell through to reusing `fp` after it
+had already been `fclose()`'d by the write path above -- a dangling
+`FILE*` passed to `fread()`/`fclose()` again. Moot now (the whole
+function is gone), but worth noting this wasn't just noisy, it was
+already broken.
+
+`fopen`/`fwrite`/`fread`/`fclose` don't lose any real regression coverage
+from this removal -- they're exercised continuously elsewhere at boot
+(RAMFS copies via `copy_floppy_file_to_ramfs()`, syscalls, ELF loading).
+
+Real side effect, not just a log-noise change: `/test.txt` was **only**
+ever created in RAMFS by this function (unlike `test.wav`/`test.mp3`/
+`main.elf`, which go through the separate `copy_floppy_file_to_ramfs()`
+helper) -- so it no longer appears in Explorer's file listing after this
+change. The floppy's own `bin/test.txt` is untouched; it's just not
+copied into RAMFS anymore.
+
+Boot-verified: rebuilt and booted. Serial log now goes straight from PCI
+enumeration to `Tasking Enabled!` with none of the removed noise. Desktop
+screenshot confirmed Explorer now lists `main.elf`/`m.lua`/`kmsglog`
+only (`test.txt` gone, as expected) with everything else rendering
+identically to before.

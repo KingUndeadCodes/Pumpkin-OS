@@ -26,8 +26,24 @@ int arp_table_curr;
 // so it can't itself be interrupted by another IRQ -- cli-ing out here is
 // what excludes the mainline side from this same window, symmetric with
 // how the stdin-stack/keyboard-IRQ fix above works.
+//
+// See docs/DOCS.md ("mods/dev/net/arp.cpp -- arp_table dedup") for the
+// scan-before-append added here: this used to be append-only, so repeated
+// traffic from the same host (e.g. every ARP request it sends, or every
+// reply lookupAdd() records) kept consuming a fresh slot instead of
+// refreshing the one it already has -- wasting the table's fixed 512-entry
+// capacity on duplicates and leaving lookup()'s linear scan searching past
+// stale copies of hosts it already knows about.
 static void arp_table_insert(const uint8_t* ip_addr, const uint8_t* mac_addr) {
     unsigned long flags = enter_critical();
+    uint32_t ip_entry = *((const uint32_t*)ip_addr);
+    for (int i = 0; i < arp_table_size; i++) {
+        if (arp_table[i].ip_addr == ip_entry) {
+            memcpy(&arp_table[i].mac_addr, mac_addr, 6);
+            exit_critical(flags);
+            return;
+        }
+    }
     memcpy(&arp_table[arp_table_curr].ip_addr, ip_addr, 4);
     memcpy(&arp_table[arp_table_curr].mac_addr, mac_addr, 6);
     if (arp_table_size < 512) arp_table_size++;

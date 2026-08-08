@@ -38,50 +38,6 @@
 
 typedef uint32_t (*read_file)(const char* filename, uint8_t* dest);
 
-static void test_vfs_file_io(read_file load_floppy) {
-    // int total = get_kmalloc_free_bytes();
-    char* floppyBuffer = malloc(64);
-    uint8_t* lowmem_floppy = (uint8_t*)0x90000;
-    disablePaging();
-    load_floppy("TEST.TXT", lowmem_floppy);
-    enablePaging();
-    memcpy(floppyBuffer, lowmem_floppy, 64);
-    serial_write_string(floppyBuffer, false, NONE);
-    serial_write_string("\n", false, NONE);
-    // sprintf(buffer, "Free heap bytes: %d\n", total);
-    // serial_write_string(buffer, false, NONE);
-    // Create a boot directory and put test.txt in it.
-    FILE* fp = fopen("/test.txt", "a");
-    if (!fp) {
-        serial_write_string("Failed to create file.\n", false, FAIL);
-    } else {
-        fwrite(floppyBuffer, 1, 64, fp);
-        serial_write_string("File created successfully!\n", INFO);
-    }
-    fclose(fp);
-    free(floppyBuffer);
-    fp = fopen("/test.txt", "r");
-    bool jumped = false;
-    jumppoint:;
-    if (!fp) {
-        serial_write_string("Failed to open file.\n", false, FAIL);
-    } else {
-        char* newBuffer = (char*)malloc(64);
-        fread(newBuffer, 1, 64, fp);
-        serial_write_string("File contents: ", false, NONE);
-        serial_write_string(newBuffer, false, NONE);
-        serial_write_string("\n", false, NONE);
-        free(newBuffer);
-    }
-    fclose(fp);
-    if (!jumped) {
-        jumped = true;
-        fp = fopen("/kmsglog", "r");
-        serial_write_string("Jumped to kmsglog\n");
-        goto jumppoint;
-    }
-}
-
 static void copyLua() {
     // File
     FILE* luaFile = fopen("/m.lua", "a");
@@ -163,12 +119,14 @@ static void procMan() {
     fwrite(contents, 1, strlen(contents), file);
     fclose(file);
     // ...
+    /*
     char* buffer = malloc(15);
     file = fopen("/hello/test.net", "r");
     fread(buffer, 1, 15, file);
     fclose(file);
     serial_write_string(buffer);
     free(buffer);
+    */
     // ...
     /*
     terminal_delete();
@@ -273,7 +231,6 @@ extern "C" void kernel_main(read_file load_floppy) {
     Logging::flush();
     write_serial('\n');
     graphics_initalize_stage2();
-    test_vfs_file_io(load_floppy);
     // serial_write_string("Initializing AC97 Audio Codec...\n");
     // initalize();
     copyLua();

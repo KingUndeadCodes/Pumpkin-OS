@@ -323,6 +323,40 @@ Wingman itself no longer being statically linked into the kernel).
 
 ---
 
+## Hardcoded guest IP (`my_ip`) — someday/maybe, NOT NOW
+
+**Do not pick this up now or in the near future** — flagged purely so it
+isn't forgotten, not as a queued task. No urgency, no deadline, revisit
+only if it actually becomes a real blocker (see below for what that would
+look like).
+
+Flagged 2026-08-04 (user). `mods/dev/net/ip.cpp:10` — `uint8_t my_ip[] =
+{10, 0, 2, 14};` — is hardcoded. `10.0.2.14` is QEMU's default
+user-mode-NAT guest address, but this project's actual `make run` target
+doesn't use user-mode NAT — it uses `-netdev socket,udp=127.0.0.1:12345,
+localaddr=127.0.0.1:12346` (`src/Makefile`), a fixed point-to-point UDP
+tunnel with no DHCP, no gateway, no real subnet. So the value isn't
+actually meaningful for how this project runs today; it's almost
+certainly inherited from the reference tutorial this networking code is
+based on (the `szhou42/osdev` links cited in `arp.cpp`), not a deliberate
+choice for this project's own setup.
+
+Not a bug today, since there's no DHCP client anywhere in this codebase
+and nothing else currently depends on the address being "correct" for a
+real network — the socket-tunnel setup doesn't route through anything
+that would reject or misdeliver based on this value. Would only become a
+real problem if: this ever points at a real bridged/tap interface instead
+of the socket tunnel (wrong address for that network), two instances run
+at once (both claiming the same IP, breaking ARP resolution), or someone
+else runs this on a QEMU setup where the guest IP isn't `10.0.2.14`. None
+of those apply to this project's current single-instance,
+socket-tunnel-only usage.
+
+If ever revisited: real fix is a DHCP client (a genuinely new subsystem,
+not a quick edit), not just moving the constant somewhere else.
+
+---
+
 ## Priority 1 — Do next
 
 Small, self-contained, no dependency on tasking. Ordered by recommended
@@ -714,7 +748,7 @@ basic single-task case, but it wasn't a targeted test of the original
 concurrent-registration scenario (e.g. two programs racing) — worth a
 dedicated pass if this ever resurfaces.
 
-### Cursor jumps back to its pre-launch position when an ELF program exits
+### ~~Cursor jumps back to its pre-launch position when an ELF program exits~~ — DONE
 
 Reported behavior: run a program from the file explorer, move the mouse
 while it's running, and once it exits the cursor snaps back to wherever it
@@ -750,6 +784,20 @@ cause described above, so this bug may simply be gone as a side effect,
 not a targeted fix. Not confirmed — worth re-testing specifically rather
 than assuming it's resolved.
 
+**Re-confirmed via a dedicated boot test (2026-08-04):** rebuilt and
+booted `image.bin`, double-clicked `main.elf` in Explorer, then moved the
+mouse (QEMU monitor `mouse_move`) to a position well away from the launch
+click while the program sat blocked on its `sys_read` prompt —
+screenshot confirmed the cursor tracked the move live (no freeze/lag
+during the block, real evidence tasking keeps mouse IRQs serviced while
+an ELF task blocks). Typed a name to let it finish and exit; a follow-up
+screenshot showed the cursor still exactly where it was moved to, not
+snapped back to the pre-launch click position. Moved the mouse once more
+post-exit to confirm tracking stayed live afterward too — matched the
+relative delta exactly. Confirms the 2026-07-08 update's theory: this was
+fully resolved as a side effect of `elf_spawn()` replacing blocking
+`elf_run()`, no separate fix needed.
+
 ### Cursor movement feels unnaturally fast after the `memcpy()` fix
 
 User feedback (2026-07-24), right after the hardware double-buffering +
@@ -773,6 +821,27 @@ divisor/multiplier on `dx`/`dy` would be the simplest first cut.
   than just picking a single reasonable constant first; only worth doing
   once there's an actual settings/config surface for a user to adjust it
   through, which doesn't exist yet anywhere in this codebase today.
+
+**Connection found (2026-08-04, user report)**: this item isn't purely
+cosmetic — it's also the direct cause of visible cursor smearing/trailing
+during fast mouse movement (separate user report, same root cause). Traced
+via `mouseFunctionWindowManager()` (`wingman.cpp`): every plain cursor-move
+event (not a drag, not over a clickable) calls `redraw_cursor()` ->
+`sys_wingman_present()` -> `redraw_screen()`, a full unthrottled 3MB
+frame-copy-plus-hardware-flip, with **no throttle at all** — unlike the
+drag path (`manager.cpp`'s `handleMouseEvent()`), which already has
+`WINGMAN_DRAG_REDRAW_INTERVAL_MS`. Since the `memcpy()` fix made PS/2
+tracking full-speed/1:1, fast movement now generates move events faster
+than the input-worker task can drain full presents for — the queue backs
+up, and the display genuinely renders several real (not corrupted)
+intermediate cursor positions in quick succession as it drains, which
+reads as smearing. Not fixed yet (explicitly deferred by the user for
+now). Two complementary fixes once picked back up: (a) this item's
+original scope — slow down the raw `dx`/`dy` so fewer/larger-delta events
+are generated in the first place; (b) give `redraw_cursor()`'s present
+call its own throttle, the same shape as the drag path's, so a burst of
+move events collapses into fewer full-frame presents regardless of input
+rate.
 
 ### Full-codebase performance/architecture audit (2026-07-07)
 
@@ -937,15 +1006,27 @@ prompt printed, typed input echoed back correctly, zero faults.
   (`are_interrupts_enabled()`) plus a shrunk retry window (5×200ms →
   3×100ms). See `docs/DOCS.md` ("`mods/dev/net/ip.cpp` — ARP-miss fail-fast
   guard and shrunk retry window").
-- `mods/dev/serial/serial.cpp` — every log call is a per-byte busy-wait
+- ~~`mods/dev/serial/serial.cpp` — every log call is a per-byte busy-wait
   chain on the UART, and `serial_write_time()` (prepended by default)
   does a full CMOS/RTC read plus 6 `itoa()` calls per log line. Used
   pervasively, including inside IRQ handlers (AC97, RTL8139), so a hot
-  log line inside an IRQ handler blocks that IRQ's own completion.
-- `net/arp.cpp` — the table is append-only with no dedup; repeated
+  log line inside an IRQ handler blocks that IRQ's own completion.~~ —
+  DONE (the CMOS-read part; the per-byte UART busy-wait itself is
+  inherent to unbuffered serial hardware and out of scope here).
+  `serial_write_time()` now uses a new `cached_unix_time()`
+  (`mods/std/time.cpp`), which only touches the CMOS once a minute to
+  resync (same reference-pair caching `unix_millis()` already used) —
+  real hardware access dropped from "every log line" to "at most
+  once/minute". See `docs/DOCS.md` ("`mods/dev/serial/serial.cpp` —
+  serial_write_time() CMOS overhead").
+- ~~`net/arp.cpp` — the table is append-only with no dedup; repeated
   traffic from the same host keeps appending duplicate entries instead of
   updating in place, wasting capacity and lengthening the linear-scan
-  lookup over time.
+  lookup over time.~~ — DONE. `arp_table_insert()` now scans the
+  populated portion of the table for a matching IP first and updates its
+  MAC in place; only a genuinely new host falls through to the original
+  append-at-cursor path. See `docs/DOCS.md` ("`mods/dev/net/arp.cpp` —
+  arp_table dedup").
 - ~~`rtl8139.cpp` / `ip.cpp` / `udp.cpp` — malloc/free churn per packet (a
   fresh heap alloc for every RX packet, a fresh scratch buffer for every
   UDP checksum, a fresh buffer for every IP send) instead of reusing
@@ -974,12 +1055,16 @@ prompt printed, typed input echoed back correctly, zero faults.
   TLB flush (`mov cr3,cr3`) on every `map_physical_memory()` call
   regardless of page count, and never uses 4MB large pages for the bulk
   identity-map.
-- `mods/std/string.cpp` — `strcmp()` does two full extra `strlen()` scans
+- ~~`mods/std/string.cpp` — `strcmp()` does two full extra `strlen()` scans
   before comparing a single byte (and returns a raw pointer difference on
   mismatch, not a proper comparison result); `memset` is still
   byte-at-a-time with no word-sized fast path. Both are extremely hot
   (VFS lookups, ELF symbol search, every buffer op). `memcpy` itself is
-  fixed — see "Recently completed" below.
+  fixed — see "Recently completed" below.~~ — DONE. `strcmp()` rewritten
+  as the standard single-pass walk-while-equal form (also fixes the
+  pointer-difference bug on mismatch); `memset()` given the same `rep
+  stosl` treatment `memcpy()` already got. See `docs/DOCS.md`
+  ("`mods/std/string.cpp` — strcmp() and memset()").
 
 #### Lower priority / informational
 

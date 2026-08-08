@@ -60,6 +60,26 @@ uint64_t unix_millis(void) {
 	return (uint64_t)millis_ref_unix_seconds * 1000ULL + (now - millis_ref_ticks);
 }
 
+// Same cached (unix_seconds, timer_ticks) reference pair as unix_millis()
+// above, but for callers that only need whole seconds and can't afford a
+// 64-bit division (this is a freestanding 32-bit-x86 build with no libgcc
+// linked in, so `uint64_t / 1000` pulls in __udivdi3, which doesn't exist
+// here -- see docs/DOCS.md, "mods/dev/serial/serial.cpp -- serial_write_time()
+// CMOS overhead"). Resyncs happen at most once/minute, so the elapsed-ms
+// value since the last resync always fits in 32 bits, letting this narrow
+// before dividing and use a plain 32-bit divide instead.
+time_t cached_unix_time(void) {
+	uint64_t now = get_timer_ticks();
+	if (!millis_ref_valid || (now - millis_ref_ticks) >= MILLIS_RESYNC_INTERVAL_MS) {
+		millis_ref_unix_seconds = time(NULL);
+		millis_ref_ticks = now;
+		millis_ref_valid = true;
+	}
+
+	uint32_t elapsed_ms = (uint32_t)(now - millis_ref_ticks);
+	return millis_ref_unix_seconds + (time_t)(elapsed_ms / 1000);
+}
+
 void civil_from_days(time_t days_since_epoch, int *year, unsigned int *month, unsigned int *day) {
 	time_t time = days_since_epoch + 719468;
 	int era = (time >= 0 ? time : time - 146096) / 146097;

@@ -245,9 +245,22 @@ int atoi(char *s) {
     return (factor * acum);
 }
 
+// See docs/DOCS.md ("mods/std/string.cpp -- memset") -- same technique as
+// memcpy() above (`rep stosl` instead of a byte-at-a-time loop), since this
+// is just as hot (every buffer zero-init in the kernel goes through it).
 void* memset(void* dest, uint8_t val, size_t count) {
 	uint8_t* destC = (unsigned char*) dest;
-	for (size_t i = 0; i < count; i++) destC[i] = val;
+	uint32_t val32 = (uint32_t)val * 0x01010101u;
+	size_t words = count / 4;
+	size_t trailing = count - words * 4;
+	__asm__ volatile(
+		"cld\n\t"
+		"rep stosl"
+		: "+D"(destC), "+c"(words)
+		: "a"(val32)
+		: "memory"
+	);
+	for (size_t i = 0; i < trailing; i++) destC[i] = val;
 	return dest;
 }
 
@@ -322,9 +335,21 @@ char *strcpy(char *s1, const char *s2) {
 }
 
 // https://github.com/ApplePy/osdev/blob/master/string.c
+// See docs/DOCS.md ("mods/std/string.cpp -- strcmp()") -- the old version
+// ran strlen() on both strings (two full scans) before ever comparing a
+// byte, then a third full pass via strncmp() -- for two long, mostly-equal
+// strings (a common case in this codebase's VFS lookups and ELF symbol
+// search) that's 3 passes over the data to do what 1 pass suffices for.
+// Also fixes a real bug: on a length mismatch it returned `s2 - s1` (a raw
+// pointer difference, essentially meaningless/nondeterministic depending on
+// where the two buffers happen to sit in memory) instead of a proper
+// sign-of-difference comparison result.
 int strcmp(const char *s1, const char *s2) {
-	if (strlen(s1) != strlen(s2)) return s2-s1;
-	return strncmp(s1, s2, strlen(s1));
+	while (*s1 && (*s1 == *s2)) {
+		s1++;
+		s2++;
+	}
+	return *(const unsigned char*)s1 - *(const unsigned char*)s2;
 }
 
 // https://github.com/ApplePy/osdev/blob/master/string.c
