@@ -1,4 +1,5 @@
 #include "./widgetdemo.h"
+#include "../../../../dev/syscall/syscall.h"
 
 #define COLOR_W 0xFFFFFFFF
 #define COLOR_BG 0xFF403a39
@@ -14,7 +15,7 @@
 // Type prefix serial_write_string() normally adds, acceptable for this
 // debug-only logging.
 static inline void wm_log(const char* msg) {
-    syscall(2 /* sys_write */, 2 /* fd: serial */, (uint32_t)msg, strlen(msg), 0, 0);
+    syscall(SYS_NR_WRITE, 2 /* fd: serial */, (uint32_t)msg, strlen(msg), 0, 0);
 }
 
 WidgetDemo::WidgetDemo(WindowManager* wm) : WingmanApp(wm) {

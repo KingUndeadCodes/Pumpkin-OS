@@ -1,5 +1,6 @@
 #include "callgate.h"
 #include "../port.cpp"
+#include "../syscall/syscall.h"
 #include <string.h>
 
 // See docs/DOCS.md ("mods/dev/gdt/gdt.cpp -- Level 2 -> Level 1 call gate").
@@ -7,7 +8,7 @@
 // I/O or serial writes directly, so logging here goes through sys_write
 // (fd=2/serial) exactly like Wingman's wm_log() helpers.
 static inline void cg_log(const char* msg) {
-    syscall(2 /* sys_write */, 2 /* fd: serial */, (uint32_t)msg, strlen(msg), 0, 0);
+    syscall(SYS_NR_WRITE, 2 /* fd: serial */, (uint32_t)msg, strlen(msg), 0, 0);
 }
 
 // Mechanism-proof pilot for the call gate itself -- reads its own CS to
@@ -19,9 +20,17 @@ static uint32_t level1_ping(uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
     uint16_t cs;
     asm volatile ("mov %%cs, %0" : "=r"(cs));
     uint8_t cpl = cs & 0x3;
-    cg_log("callgate: level1_ping entered at CPL=");
-    cg_log(itoa(cpl, 10));
-    cg_log("\n");
+    // See docs/DOCS.md ("mods/dev/callgate/callgate.cpp -- itoa() reentrancy
+    // fix"). itoa(cpl, 10)'s result used to survive across cg_log()'s own
+    // syscall() trap (a full int 0x80 round trip) before being consumed --
+    // exactly the shared-static-buffer clobber window isr.cpp's own itoa()
+    // avoidance was fixed for. sprintf() also calls itoa() internally, but
+    // consumes it immediately in the same synchronous call, no trap in
+    // between -- same risk shape this codebase already accepts elsewhere
+    // (e.g. serial.cpp's printf_serial()), and it collapses 3 syscalls into 1.
+    char buf[48];
+    sprintf(buf, "callgate: level1_ping entered at CPL=%d\n", cpl);
+    cg_log(buf);
     return 0xCA11DA7E;
 }
 
@@ -35,9 +44,9 @@ static const level1_fn level1_table[] = {
 
 extern "C" uint32_t level1_dispatch(uint32_t op, uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
     if (op >= LEVEL1_COUNT) {
-        cg_log("callgate: invalid op (");
-        cg_log(itoa(op, 10));
-        cg_log(")\n");
+        char buf[48];
+        sprintf(buf, "callgate: invalid op (%d)\n", op);
+        cg_log(buf);
         return (uint32_t)-1;
     }
     return level1_table[op](a, b, c, d);

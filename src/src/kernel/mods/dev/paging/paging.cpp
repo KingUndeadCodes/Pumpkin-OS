@@ -21,8 +21,10 @@ void PagingInstall(void) {
 */
 // #include "paging_utils.h"
 #include "../memory/allocator.h"
+#include "../serial/serial.h"
 #include "paging.h"
 #include "pat/pat.h"
+#include <stdlib.h>
 
 void initialize_page_directory (unsigned int* page_directory){
     int i;
@@ -87,7 +89,16 @@ void PagingInstall(void) {
 uint32_t* get_or_create_page_table(size_t pd_index, uint32_t flags) {
     if (!(page_directory[pd_index] & PAGE_PRESENT)) {
         uintptr_t new_table_phys = (uintptr_t)alloc_phys_page();
-        
+        // See docs/DOCS.md ("mods/dev/paging/paging.cpp -- get_or_create_page_table()
+        // OOM check"). Without this, an exhausted physical allocator returns NULL
+        // (address 0), and the code below would zero-fill and install physical page
+        // 0 -- the real-mode IVT/BDA -- as a live page table, corrupting low memory
+        // instead of failing the mapping cleanly.
+        if (new_table_phys == 0) {
+            serial_write_string("kernel: panic: out of physical memory in get_or_create_page_table()\n");
+            abort();
+        }
+
         // Optional: identity-map the new page table temporarily so you can write to it
         map_physical_memory(new_table_phys, new_table_phys, PAGE_SIZE, PAGE_PRESENT | PAGE_WRITABLE);
 

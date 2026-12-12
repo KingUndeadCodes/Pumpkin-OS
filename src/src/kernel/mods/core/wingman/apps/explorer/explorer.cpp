@@ -1,4 +1,5 @@
 #include "./explorer.h"
+#include "../../../../dev/syscall/syscall.h"
 
 #define COLOR_R 0xFFFF0000
 #define COLOR_G 0xFF00FF00
@@ -17,7 +18,7 @@
 // Type prefix serial_write_string() normally adds, acceptable for these
 // failure-path diagnostic logs.
 static inline void wm_log(const char* msg) {
-    syscall(2 /* sys_write */, 2 /* fd: serial */, (uint32_t)msg, strlen(msg), 0, 0);
+    syscall(SYS_NR_WRITE, 2 /* fd: serial */, (uint32_t)msg, strlen(msg), 0, 0);
 }
 
 /*
@@ -503,7 +504,7 @@ bool FileManager::fileClick(bool* redrawNeeded, uint8_t* redraw_description) {
             // ring 1) and why this also fixes a real pre-existing
             // use-after-free (the old code freed `buffer` immediately after
             // play_wav() returned, even though play_wav() is asynchronous).
-            syscall(7 /* sys_audio_play_wav */, (uint32_t)buffer, buffer_len, 0, 0, 0);
+            syscall(SYS_NR_AUDIO_PLAY_WAV, (uint32_t)buffer, buffer_len, 0, 0, 0);
             free(buffer);
         } else if (EndsWith(files[this->currentSelection].filename, ".mp3") == 1) {
             const char* fname = files[this->currentSelection].filename;
@@ -532,7 +533,7 @@ bool FileManager::fileClick(bool* redrawNeeded, uint8_t* redraw_description) {
             // before returning, so there's no need to block here (the old
             // hlt-poll loop waiting on AC97IsPlaying() is gone) or wait to
             // free our own buffer.
-            syscall(8 /* sys_audio_play_mp3 */, (uint32_t)buffer, buffer_len, 0, 0, 0);
+            syscall(SYS_NR_AUDIO_PLAY_MP3, (uint32_t)buffer, buffer_len, 0, 0, 0);
             free(buffer);
         } else if (EndsWith(files[this->currentSelection].filename, ".elf") == 1) {
             openPath:

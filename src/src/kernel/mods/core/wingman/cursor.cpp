@@ -1,4 +1,5 @@
 #include "./headers/cursor.h"
+#include "../../dev/syscall/syscall.h"
 
 static int mouse_x = 0;
 static int mouse_y = 0;
@@ -58,5 +59,5 @@ void redraw_cursor(WindowManager *wm, int x, int y) {
     if (x == mouse_x && y == mouse_y) return;
     mouse_x = x;
     mouse_y = y;
-    syscall(5 /* sys_wingman_present */, 0, 0, 0, 0, 0);
+    syscall(SYS_NR_WINGMAN_PRESENT, 0, 0, 0, 0, 0);
 };

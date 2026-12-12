@@ -26,7 +26,7 @@ static void elf_log(const char* fmt, ...) {
     va_start(args, fmt);
     vsprintf(buf, fmt, args);
     va_end(args);
-    syscall(2 /* sys_write */, 2 /* fd: serial */, (uint32_t)buf, strlen(buf), 0, 0);
+    syscall(SYS_NR_WRITE, 2 /* fd: serial */, (uint32_t)buf, strlen(buf), 0, 0);
 }
 
 static inline Elf32_Shdr *elf_sheader(Elf32_Ehdr *hdr) {

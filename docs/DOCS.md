@@ -5746,3 +5746,138 @@ enumeration to `Tasking Enabled!` with none of the removed noise. Desktop
 screenshot confirmed Explorer now lists `main.elf`/`m.lua`/`kmsglog`
 only (`test.txt` gone, as expected) with everything else rendering
 identically to before.
+
+## Full-repo code review fixes (2026-08-13)
+
+A `/code-review` pass over the whole repo (not a diff) surfaced 8
+findings. All addressed in one pass; boot-verified together (full clean
+boot with networking/audio/VBE all attached, GUI renders and responds to
+input, Explorer directory listing correct across repeated calls).
+
+### `mods/dev/memory/allocator.cpp` -- init_phys_allocator() bitmap bounds check
+
+`bitmap[]` only covers `MAX_PHYS_MEM` (1GiB) worth of pages, but the loop
+marking SMAP-reported usable regions free had no bound against that --
+`free_phys_page()` already guards the same bitmap this way, this was the
+matching gap on the init path. On a host with >=1GiB RAM, `BIT_CLEAR()`
+would write past the end of the static array, corrupting adjacent
+globals during boot before any allocation even happens. Fixed by
+clamping `end` to `MAX_PAGES * PAGE_SIZE` before the marking loop.
+QEMU's 256MB test config never exercised this path either way.
+
+### `mods/dev/paging/paging.cpp` -- get_or_create_page_table() OOM check
+
+`alloc_phys_page()`'s result (a new page table's physical address) was
+used unchecked. On exhaustion it returns NULL -- the code would then
+zero-fill physical page 0 (the real-mode IVT/BDA) and install it as a
+live page table, corrupting low memory instead of failing cleanly. Fixed
+with an explicit NULL check that panics loudly (`serial_write_string()` +
+`abort()`, both safe at ring 0, which this call always runs at) rather
+than continuing into corruption.
+
+### `mods/core/wingman/wingman.cpp` -- sys_wingman_wait_event() lost-wakeup fix
+
+`sys_wingman_wait_event()`'s empty-queue check and the TASK_BLOCKED
+transition used to be two separate steps -- a plain read, then
+`task_block()` setting the state internally. `queueMouseEventForWingman()`/
+`queueKeyEventForWingman()` run directly in mouse/keyboard IRQ context, so
+an event could be queued and `task_wake()` called in the gap between the
+two, while this task's state was still TASK_RUNNING -- `task_wake()` only
+promotes TASK_BLOCKED -> TASK_READY, so that wake is silently a no-op,
+and the task then blocks anyway on an event that already arrived, not
+waking again until an unrelated later event happens to arrive.
+
+Fixed by holding `enter_critical()` (cli) across both the check and the
+state transition (duplicating `task_block()`'s own state-transition lines
+rather than threading a held lock through the shared helper every other
+caller uses lock-free). The producer only ever runs from a real hardware
+IRQ, which cli literally masks -- so it cannot observe or race this task
+in the TASK_RUNNING state while the section is held. Verified safe against
+`task_block()`'s own `int $0x20` mechanism: it's a software interrupt
+(works regardless of IF), and the resumed task's EFLAGS come from its own
+saved trap frame at the point `int $0x20` was issued (IF=1, since
+`exit_critical()` runs right before it) -- not from whatever the
+scheduler's own IF state happened to be in between, so no interrupts stay
+stuck disabled after waking. This exact race also exists in
+`stdin_read_line()` (`syscall.cpp`) via the same shape -- left alone, out
+of scope for this pass; noted for a possible follow-up.
+
+### `mods/std/stdlib.cpp` -- ring-safe panic path
+
+`free()`'s double-free panic and `abort()` both called
+`serial_write_string()` directly (raw port I/O) and `abort()` itself
+executed `hlt` -- both CPL0-only, illegal above ring 0. `free()` is
+reachable from ring 1 today (`elf.cpp` calls `free(stack)`/`free(buffer)`
+from the ring-1 input-worker task while loading an ELF), so a double-free
+hit from there used to turn a diagnosable panic message into an
+unhandled #GP before the message even got out.
+
+Fixed with a new `panic_log()` helper that checks CPL directly via `%cs`
+(not `g_current->ring`, so it works even before tasking is initialized --
+`abort()` has to handle very-early boot failures too) and routes through
+`sys_write` (matching `elf_log()`/`wm_log()`'s established pattern) when
+above ring 0. `abort()` itself now also skips the `hlt` instruction
+above ring 0 (also CPL0-only) and falls through to the `while(1)` spin,
+which needs no privilege and halts correctly either way. Ring 1+ callers
+are guaranteed the `int 0x80` gate is already installed, since reaching
+any ring above 0 requires the ring-transition machinery (which installs
+it) to have already run.
+
+### `mods/dev/ramfs/ramfs.cpp` -- per-task readdir cache
+
+The single-entry `readdir_cache_node`/`_idx`/`_entry` globals were shared
+across every caller. With real preemptive multitasking, two tasks
+listing directories concurrently (even different ones) would thrash the
+one shared slot. Traced through carefully first: the strict
+`idx == cache_idx + 1` equality check means a stale/foreign cache entry
+can only ever produce a full-rescan fallback or a coincidentally-correct
+hit (since idx values map deterministically to positions in the shared
+per-node linked list, regardless of which task populated the cache) --
+not actually wrong data, contrary to how the finding was first phrased.
+The real, confirmed impact is losing the O(n)->O(1) sequential-access
+speedup under concurrent access, not correctness.
+
+Fixed anyway by giving each task its own slot: a small
+`ReaddirCacheSlot[MAX_TASKS]` table, looked up by `g_current` via a
+bounded linear scan (32 entries, still effectively O(1) next to the O(n)
+rescan it avoids). Removes the cross-task interference entirely rather
+than relying on the equality check's incidental safety. Both cache
+invalidation sites (node create/delete) now clear every slot
+unconditionally, matching the original single-global's own
+invalidate-on-any-mutation behavior exactly, just extended across the
+per-task table.
+
+### `mods/dev/callgate/callgate.cpp` -- itoa() reentrancy fix
+
+`level1_ping()`/`level1_dispatch()` called `cg_log(itoa(n, 10))` --
+`itoa()`'s result used to survive across `cg_log()`'s own `syscall()`
+trap (a full `int 0x80` round trip) before being consumed, reintroducing
+the shared-static-buffer clobber window `isr.cpp` was fixed to avoid
+elsewhere in this codebase. Fixed with `sprintf()` instead, building the
+full message into a local buffer in one call. `sprintf()` also calls
+`itoa()` internally, but consumes it immediately in the same synchronous
+call with no trap in between -- same risk shape this codebase already
+accepts elsewhere (e.g. `serial.cpp`'s `printf_serial()`) -- and it
+collapses 3 syscalls into 1 per log line.
+
+### `mods/dev/syscall/syscall.h` -- named syscall numbers
+
+Every Wingman-side syscall call site (`wingman.cpp`, `cursor.cpp`,
+`explorer.cpp`, `widgetdemo.cpp`, `elf.cpp`, `callgate.cpp`) used bare
+integer literals with only a trailing comment, unlike the existing
+`SYS_O_READ`/`WRITE`/`APPEND` convention already in this header.
+Reordering or inserting a `syscall_table[]` entry would have silently
+repointed every call site at the wrong handler with no compiler error.
+Added a matching `SYS_NR_*` enum (0-9, mirroring `syscall_table[]`'s
+actual order) and updated every call site across the 6 files; each
+needed `syscall.h` added to its includes (only `wingman.cpp`/`elf.cpp`
+already had it).
+
+### Cleanup
+
+The 8th finding flagged `diag_log()` in `wingman.cpp` as a 5th
+reimplementation of the `wm_log()`/`elf_log()`/`cg_log()` pattern -- this
+was a throwaway diagnostic function left over from investigating an
+earlier (unrelated, now-reverted) drag-performance report and has been
+removed entirely along with its call sites, rather than folded into a
+shared helper (nothing left to share it with).

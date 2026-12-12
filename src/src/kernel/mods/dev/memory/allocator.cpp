@@ -33,6 +33,15 @@ void init_phys_allocator(mem_region_t* regions, size_t count) {
         start = (start + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
         end   = end & ~(PAGE_SIZE - 1);
 
+        // See docs/DOCS.md ("mods/dev/memory/allocator.cpp -- init_phys_allocator()
+        // bitmap bounds check") -- bitmap[] only covers MAX_PHYS_MEM worth of pages;
+        // an SMAP-reported usable region extending past that (any host with >=1GiB
+        // RAM) would otherwise write BIT_CLEAR() past the end of the static array.
+        // free_phys_page() already guards the same bitmap this way; this closes the
+        // matching gap on the init path.
+        uintptr_t maxAddr = (uintptr_t)MAX_PAGES * PAGE_SIZE;
+        if (end > maxAddr) end = maxAddr;
+
         for (uintptr_t addr = start; addr < end; addr += PAGE_SIZE) {
             size_t page_index = addr / PAGE_SIZE;
             BIT_CLEAR(bitmap, page_index); // mark page as free

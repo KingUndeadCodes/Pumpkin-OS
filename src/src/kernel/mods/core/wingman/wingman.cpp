@@ -71,7 +71,7 @@ uint32_t sys_wingman_present(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {
 // change again once the input-worker task actually moves to ring 1 (and
 // costs nothing extra at ring 0 today beyond one int 0x80 round trip).
 static inline void wingman_present_via_syscall(void) {
-    syscall(5 /* sys_wingman_present */, 0, 0, 0, 0, 0);
+    syscall(SYS_NR_WINGMAN_PRESENT, 0, 0, 0, 0, 0);
 }
 
 static void keyboardFunctionWindowManager(char key, bool shift, bool meta, unsigned char scancode) {
@@ -147,8 +147,34 @@ void queueKeyEventForWingman(char key, bool shift, bool meta, unsigned char scan
 // this skips the is_user_accessible() validation sys_read/sys_write use for
 // genuinely untrusted ring-3 buffers.
 uint32_t sys_wingman_wait_event(uint32_t event_out, uint32_t, uint32_t, uint32_t, uint32_t) {
-    while (g_inputQueueTail == g_inputQueueHead) task_block();
+    // See docs/DOCS.md ("mods/core/wingman/wingman.cpp -- sys_wingman_wait_event()
+    // lost-wakeup fix"). The empty-queue check and the TASK_BLOCKED transition
+    // used to happen as two separate steps (a plain read, then task_block()
+    // internally setting the state) -- queueMouseEventForWingman()/
+    // queueKeyEventForWingman() run directly in mouse/keyboard IRQ context
+    // (registered via kb_add_event()/mouse_add_event()), so an event could be
+    // queued and task_wake() called in the gap between the two, while this
+    // task's state was still TASK_RUNNING -- task_wake() only promotes
+    // TASK_BLOCKED -> TASK_READY, so that wake is silently a no-op, and the
+    // task then blocks anyway on an event that already arrived. Holding
+    // enter_critical() (cli) across the check and the state transition closes
+    // this: the producer only ever runs from a real hardware IRQ, which
+    // cli literally masks, so it cannot observe (or race) this task in the
+    // TASK_RUNNING state while the section is held. Duplicates task_block()'s
+    // own state-transition lines (rather than calling it with the section
+    // still held) so the critical section's exact boundary -- release right
+    // before the same `int $0x20` task_block() itself would issue -- is
+    // explicit here, instead of threading a held lock through a shared helper
+    // every other caller uses lock-free.
     unsigned long flags = enter_critical();
+    while (g_inputQueueTail == g_inputQueueHead) {
+        sched_lock();
+        if (g_current) g_current->state = TASK_BLOCKED;
+        sched_unlock();
+        exit_critical(flags);
+        asm volatile("int $0x20");
+        flags = enter_critical();
+    }
     WingmanInputEvent e = g_inputQueue[g_inputQueueTail];
     g_inputQueueTail = (g_inputQueueTail + 1) % WINGMAN_INPUT_QUEUE_SIZE;
     exit_critical(flags);
@@ -159,7 +185,7 @@ uint32_t sys_wingman_wait_event(uint32_t event_out, uint32_t, uint32_t, uint32_t
 static void wingman_input_worker_fn(void* arg) {
     while (true) {
         WingmanInputEvent e;
-        syscall(9 /* sys_wingman_wait_event */, (uint32_t)&e, 0, 0, 0, 0);
+        syscall(SYS_NR_WINGMAN_WAIT_EVENT, (uint32_t)&e, 0, 0, 0, 0);
         if (e.type == WINGMAN_EVENT_MOUSE) mouseFunctionWindowManager(e.x, e.y, e.dx, e.dy, e.buttons);
         else keyboardFunctionWindowManager(e.key, e.shift, e.meta, e.scancode);
     }
@@ -191,8 +217,8 @@ void initalizeWindowSystem(void) {
         // syscall/syscall.cpp -- fire-and-forget audio syscalls", ring-1
         // logging note).
         const char msg[] = "Initializing AC97 Audio Codec...\n";
-        syscall(2 /* sys_write */, 2 /* fd: serial */, (uint32_t)msg, strlen(msg), 0, 0);
-        syscall(6 /* sys_audio_init */, 0, 0, 0, 0, 0);
+        syscall(SYS_NR_WRITE, 2 /* fd: serial */, (uint32_t)msg, strlen(msg), 0, 0);
+        syscall(SYS_NR_AUDIO_INIT, 0, 0, 0, 0, 0);
     });
     messageBox->addButton("Ignore", rgb(255, 0, 0));
     new WidgetDemo(wm);

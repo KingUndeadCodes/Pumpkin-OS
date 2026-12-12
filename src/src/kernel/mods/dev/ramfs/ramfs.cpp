@@ -1,5 +1,6 @@
 #include "ramfs.h"
 #include "../spinlock.h"
+#include "../tasking/tasking.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -52,9 +53,44 @@ static vfs_node_t* ramfs_create_node(vfs_node_t* parent, const char* name, int t
 // increasing idx resume from where the previous call left off instead of
 // rescanning. See docs/DOCS.md ("mods/dev/ramfs/ramfs.cpp -- readdir
 // sequential-access cache").
-static vfs_node_t* readdir_cache_node = nullptr;
-static size_t readdir_cache_idx = 0;
-static ramfs_dirent_t* readdir_cache_entry = nullptr;
+//
+// See docs/DOCS.md ("mods/dev/ramfs/ramfs.cpp -- per-task readdir cache")
+// for why this is now a small per-task table instead of one shared global
+// slot: with real preemptive multitasking, two tasks listing directories
+// concurrently (even different ones) used to thrash a single shared cache
+// entry, losing the sequential-access speedup this exists for entirely
+// whenever they interleaved. Keyed by g_current (the calling task) via a
+// bounded linear scan over MAX_TASKS entries -- small and fixed, so still
+// effectively O(1) next to the O(n) rescan it's avoding.
+struct ReaddirCacheSlot {
+    task_t* task;
+    vfs_node_t* node;
+    size_t idx;
+    ramfs_dirent_t* entry;
+};
+static ReaddirCacheSlot readdir_cache[MAX_TASKS];
+
+// Finds this task's existing slot, or claims a free/least-recently-used one.
+// Not reentrant-safe on its own -- callers must hold g_ramfs_lock.
+static ReaddirCacheSlot* readdir_cache_slot_for_current_task(void) {
+    ReaddirCacheSlot* freeSlot = nullptr;
+    for (int i = 0; i < MAX_TASKS; i++) {
+        if (readdir_cache[i].task == g_current) return &readdir_cache[i];
+        if (freeSlot == nullptr && readdir_cache[i].task == nullptr) freeSlot = &readdir_cache[i];
+    }
+    // No existing slot and the table's full (more concurrent readdir()
+    // callers than MAX_TASKS, i.e. every task in the system at once) --
+    // reuse slot 0 rather than doing nothing; worst case is that task's
+    // cache misses once, same as the shared-global behavior this replaces.
+    return freeSlot != nullptr ? freeSlot : &readdir_cache[0];
+}
+
+// Invalidates every task's cached slot, matching the original single-global
+// cache's own invalidate-unconditionally-on-any-mutation behavior -- callers
+// must hold g_ramfs_lock.
+static void readdir_cache_invalidate_all(void) {
+    for (int i = 0; i < MAX_TASKS; i++) readdir_cache[i].node = nullptr;
+}
 
 static void safe_strncpy(char *dst, const char *src, size_t n) {
     if (n == 0) return;
@@ -231,7 +267,7 @@ static vfs_node_t* ramfs_create_node(vfs_node_t* parent_node, const char* name, 
     // New entries are prepended at the head, which shifts every existing
     // entry's idx by one -- invalidate the readdir cursor cache so a stale
     // idx mapping can't be resumed from.
-    readdir_cache_node = nullptr;
+    readdir_cache_invalidate_all();
     spinlock_release(&g_ramfs_lock);
     return node;
 }
@@ -240,10 +276,11 @@ static int ramfs_readdir(vfs_node_t* node, size_t idx, struct dirent* out) {
     if (!node || !out) return -1;
     ramfs_node_data_t* d = (ramfs_node_data_t*)node->fs_data;
     spinlock_acquire(&g_ramfs_lock);
+    ReaddirCacheSlot* slot = readdir_cache_slot_for_current_task();
     ramfs_dirent_t* e;
     size_t i;
-    if (readdir_cache_node == node && readdir_cache_entry != nullptr && idx == readdir_cache_idx + 1) {
-        e = readdir_cache_entry->next;
+    if (slot->node == node && slot->entry != nullptr && idx == slot->idx + 1) {
+        e = slot->entry->next;
         i = idx;
     } else {
         e = d->dir.children;
@@ -253,15 +290,16 @@ static int ramfs_readdir(vfs_node_t* node, size_t idx, struct dirent* out) {
         if (i == idx) {
             safe_strncpy(out->d_name, e->node->name, VFS_MAX_NAME);
             out->d_type = e->node->type;
-            readdir_cache_node = node;
-            readdir_cache_idx = idx;
-            readdir_cache_entry = e;
+            slot->task = g_current;
+            slot->node = node;
+            slot->idx = idx;
+            slot->entry = e;
             spinlock_release(&g_ramfs_lock);
             return 0;
         }
     }
     // idx out of range -- invalidate so a later fresh pass over this node rescans from the head.
-    readdir_cache_node = nullptr;
+    slot->node = nullptr;
     spinlock_release(&g_ramfs_lock);
     return -1;
 }
@@ -308,7 +346,7 @@ int ramfs_delete_node(vfs_node_t* node) {
     // The readdir cursor cache above may hold a pointer to this exact entry (or
     // one after it, whose idx mapping is now shifted) -- invalidate unconditionally
     // rather than trying to prove it's safe.
-    readdir_cache_node = nullptr;
+    readdir_cache_invalidate_all();
     free(entry);
     if (pd->dir.child_count) pd->dir.child_count--;
     spinlock_release(&g_ramfs_lock);

@@ -1,6 +1,7 @@
 #include "include/stdlib.h"
 #include "../../dev/serial/serial.h"
 #include "../../dev/spinlock.h"
+#include "../../dev/port.cpp"
 
 // See docs/DOCS.md ("mods/dev/spinlock.h") -- malloc/free's free-list is
 // confirmed touched only by task context, never an IRQ handler, so a
@@ -16,9 +17,36 @@ div_t div(int numerator, int denominator) {
     return div;
 }
 
+// See docs/DOCS.md ("mods/std/stdlib.cpp -- ring-safe panic path"). raw
+// port I/O (serial_write_string()) and `hlt` are both CPL0-only -- illegal
+// above ring 0, exactly like the raw outb/inb elf_log()'s own comment
+// documents faulting on. free()'s double-free check is reachable from
+// ring 1 today (elf.cpp calls free(stack)/free(buffer) from the ring-1
+// input-worker task while loading an ELF), so a double-free hit from there
+// used to turn a diagnosable panic message into an unhandled #GP before
+// the message ever got out. Checks CPL directly via %cs (not g_current's
+// ring field) so this works even before tasking is initialized, since
+// abort() also has to handle very-early boot failures. Ring 1+ callers are
+// guaranteed the int 0x80 gate is already installed -- you can't reach any
+// ring above 0 without the ring-transition machinery (which installs it)
+// having already run first.
+static void panic_log(const char* msg) {
+    uint16_t cs;
+    asm volatile ("mov %%cs, %0" : "=r"(cs));
+    if ((cs & 3) == 0) {
+        serial_write_string(msg);
+    } else {
+        syscall(2 /* sys_write */, 2 /* fd: serial */, (uint32_t)msg, strlen(msg), 0, 0);
+    }
+}
+
 __attribute__((__noreturn__)) void abort(void) {
-	serial_write_string("kernel: panic: abort()\n");
-    asm volatile("hlt");
+	panic_log("kernel: panic: abort()\n");
+    uint16_t cs;
+    asm volatile ("mov %%cs, %0" : "=r"(cs));
+    if ((cs & 3) == 0) {
+        asm volatile("hlt");
+    }
 	while (1);
 	__builtin_unreachable();
 }
@@ -194,7 +222,7 @@ void free(void *ptr) {
     // runs, block->in_use is unconditionally false and the list itself may
     // already be corrupted.
     if (!block->in_use) {
-        serial_write_string("kernel: panic: double free detected\n");
+        panic_log("kernel: panic: double free detected\n");
         abort();
     }
     free_list_insert(block);
